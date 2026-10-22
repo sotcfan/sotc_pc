@@ -60,7 +60,37 @@ Id EmitReadConst(EmitContext& ctx, IR::Inst* inst, Id addr, Id offset) {
     return ctx.EmitFlatbufferLoad(ctx.ConstU32(flatbuf_off_dw));
 }
 
+// sotcport (M3): a read of a buffer through its address (BufferResource::is_bda). `index` counts
+// elements of 1 << elem_shift bytes from the buffer's base; the base address and the size in
+// bytes are in the flatbuf after the flattened user data. Out of range gives 0 (the GCN's range
+// check) without a branch: the read goes to element 0 and its value is dropped, so the CPU gives
+// an empty buffer a valid address too (Rasterizer::BindBuffers).
+static Id EmitBdaBufferLoad(EmitContext& ctx, u32 handle, Id index, u32 elem_shift, Id elem_type) {
+    const auto& spv_buffer = ctx.buffers[handle];
+    const u32 slot = ctx.info.srt_info.flattened_bufsize_dw + spv_buffer.bda_slot * 4;
+    const Id lo = ctx.OpUConvert(ctx.U64, ctx.EmitFlatbufferLoad(ctx.ConstU32(slot)));
+    const Id hi = ctx.OpUConvert(ctx.U64, ctx.EmitFlatbufferLoad(ctx.ConstU32(slot + 1)));
+    const Id size = ctx.EmitFlatbufferLoad(ctx.ConstU32(slot + 2));
+    const Id base = ctx.OpBitwiseOr(ctx.U64, lo, ctx.OpShiftLeftLogical(ctx.U64, hi, ctx.ConstU32(32U)));
+    const u32 elem_bytes = 1U << elem_shift;
+    // In range: index < size >> elem_shift (whole elements only).
+    const Id count = ctx.OpShiftRightLogical(ctx.U32[1], size, ctx.ConstU32(elem_shift));
+    const Id in_range = ctx.OpULessThan(ctx.U1[1], index, count);
+    const Id safe_index = ctx.OpSelect(ctx.U32[1], in_range, index, ctx.u32_zero_value);
+    const auto [block_pointer_type, elem_pointer_type] =
+        ctx.ReadOnlyBlockPointers(elem_type, elem_bytes);
+    const Id block = ctx.OpConvertUToPtr(block_pointer_type, base);
+    const Id pointer = ctx.OpAccessChain(elem_pointer_type, block, ctx.u32_zero_value, safe_index,
+                                         ctx.u32_zero_value);
+    const Id value = ctx.OpLoad(elem_type, pointer, spv::MemoryAccessMask::Aligned, elem_bytes);
+    const Id zero = elem_shift == 3 ? ctx.u64_zero_value : ctx.Constant(elem_type, 0U);
+    return ctx.OpSelect(elem_type, in_range, value, zero);
+}
+
 Id EmitReadConstBuffer(EmitContext& ctx, u32 handle, Id index) {
+    if (ctx.buffers[handle].is_bda) { // sotcport (M3)
+        return EmitBdaBufferLoad(ctx, handle, index, 2, ctx.U32[1]);
+    }
     const auto& buffer = ctx.buffers[handle];
     if (const Id offset = buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
         index = ctx.OpIAdd(ctx.U32[1], index, offset);
@@ -380,6 +410,15 @@ void EmitSetPatch(EmitContext& ctx, IR::Patch patch, Id value) {
 template <u32 N, PointerType alias>
 static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     const auto& spv_buffer = ctx.buffers[handle];
+    if (spv_buffer.is_bda) { // sotcport (M3)
+        const auto& types = alias == PointerType::U32 ? ctx.U32 : ctx.F32;
+        boost::container::static_vector<Id, N> values;
+        for (u32 i = 0; i < N; i++) {
+            const Id index_i = i == 0 ? address : ctx.OpIAdd(ctx.U32[1], address, ctx.ConstU32(i));
+            values.push_back(EmitBdaBufferLoad(ctx, handle, index_i, 2, types[1]));
+        }
+        return N == 1 ? values[0] : ctx.OpCompositeConstruct(types[N], values);
+    }
     if (const Id offset = spv_buffer.Offset(PointerSize::B32); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
@@ -400,6 +439,9 @@ static Id EmitLoadBufferB32xN(EmitContext& ctx, IR::Inst* inst, u32 handle, Id a
 
 Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     const auto& spv_buffer = ctx.buffers[handle];
+    if (spv_buffer.is_bda) { // sotcport (M3)
+        return EmitBdaBufferLoad(ctx, handle, address, 0, ctx.U8);
+    }
     if (const Id offset = spv_buffer.Offset(PointerSize::B8); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
@@ -411,6 +453,9 @@ Id EmitLoadBufferU8(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
 
 Id EmitLoadBufferU16(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     const auto& spv_buffer = ctx.buffers[handle];
+    if (spv_buffer.is_bda) { // sotcport (M3)
+        return EmitBdaBufferLoad(ctx, handle, address, 1, ctx.U16);
+    }
     if (const Id offset = spv_buffer.Offset(PointerSize::B16); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }
@@ -438,6 +483,9 @@ Id EmitLoadBufferU32x4(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address)
 
 Id EmitLoadBufferU64(EmitContext& ctx, IR::Inst* inst, u32 handle, Id address) {
     const auto& spv_buffer = ctx.buffers[handle];
+    if (spv_buffer.is_bda) { // sotcport (M3)
+        return EmitBdaBufferLoad(ctx, handle, address, 3, ctx.U64);
+    }
     if (const Id offset = spv_buffer.Offset(PointerSize::B64); Sirit::ValidId(offset)) {
         address = ctx.OpIAdd(ctx.U32[1], address, offset);
     }

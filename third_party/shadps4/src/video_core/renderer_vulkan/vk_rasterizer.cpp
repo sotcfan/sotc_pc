@@ -2023,6 +2023,18 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
+void Rasterizer::BeginCommandBuffer() {
+    if (!VideoCore::BufferCache::BatchSync()) {
+        return;
+    }
+    if (draw_pipe && OnStageA()) {
+        PostTask([](Rasterizer& self, const u8*) { self.buffer_cache.SynchronizeCpuWrites(); },
+                 nullptr, 0);
+        return;
+    }
+    buffer_cache.SynchronizeCpuWrites();
+}
+
 void Rasterizer::OnSubmit() {
     DrainDrawPipe(DrawPipe::ReasonSubmit); // sotcport: two-stage draw pipeline
     buffer_cache.TickFrame();
@@ -2101,6 +2113,8 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         uses_dma |= stage->uses_dma;
         ++memo_stage;
     }
+    // sotcport (M3): is_bda buffers have no descriptor write (sized for every buffer above).
+    set_writes.resize(set_write_index);
 
     if (uses_dma) {
         buffer_cache.SynchronizeDmaBuffers();
@@ -2262,8 +2276,9 @@ void Rasterizer::ReuseBindings(const Pipeline* pipeline) {
     for (const auto& dynamic : bind_memo.dynamics) {
         auto& info = buffer_infos[dynamic.info_index];
         if (dynamic.address == 0) {
-            const auto flat = stages[dynamic.stage]->FlatUserData();
-            info.offset = stream.Copy(flat.data(), flat.size_bytes(), alignment);
+            // sotcport (M3): with the same addresses after it as last time (same V#s).
+            info.offset = CopyFlatbuf(*stages[dynamic.stage], bda_slots_per_stage[dynamic.stage],
+                                      alignment);
             continue;
         }
         // As BufferCache::ObtainBuffer streams it, then BindBuffers aligns it.
@@ -2456,6 +2471,42 @@ void Rasterizer::PatchFlatUserData(VideoCore::StreamBuffer& flatbuf, u64 offset,
     bound_buffers.emplace_back(&flatbuf, offset, size, vk::AccessFlagBits2::eShaderRead);
 }
 
+u64 Rasterizer::BindSize(VAddr address, u64 sharp_size, bool is_written) {
+    u64 size = memory->ClampRangeSize(address, sharp_size);
+    // sotcport: the game binds many read-only buffers without a real size (num_records ~4 GiB:
+    // no bounds on the console), each draw pointing the base at its own data. Clamped to the end
+    // of their mapping, some covered 161 MB and 2.7 GB of memory, all of it made resident in
+    // VRAM and kept up to date with the CPU's writes: a 4 GB card ran out of VRAM and paged
+    // (2026-10-19, GTX 1650). They get a window from their base instead, far more than a draw
+    // reads: Pro mode on the GTX 1650 27 -> 39 FPS, same image at a still scene.
+    // SOTC_UNBOUNDED_WINDOW=<MB> sets it (0: the whole mapping, as before).
+    static const u64 unbounded_window = [] {
+        const char* mb = std::getenv("SOTC_UNBOUNDED_WINDOW");
+        return (mb ? std::strtoull(mb, nullptr, 0) : u64{64}) << 20;
+    }();
+    if (unbounded_window && !diag::On(diag::WholeBuffersOn) && !is_written &&
+        sharp_size >= (u64{1} << 30)) {
+        size = std::min(size, unbounded_window);
+    }
+    return size;
+}
+
+u64 Rasterizer::CopyFlatbuf(const Shader::Info& stage, std::span<const u32> bda_slots,
+                            u64 alignment) {
+    // sotcport (M3): the flattened user data, then the addresses of the is_bda buffers.
+    auto& stream = buffer_cache.GetStreamBuffer();
+    const auto flat = stage.FlatUserData();
+    if (bda_slots.empty()) {
+        return stream.Copy(flat.data(), flat.size_bytes(), alignment);
+    }
+    const u64 size = flat.size_bytes() + bda_slots.size_bytes();
+    const auto [data, offset] = stream.Map(size, alignment);
+    std::memcpy(data, flat.data(), flat.size_bytes());
+    std::memcpy(data + flat.size_bytes(), bda_slots.data(), bda_slots.size_bytes());
+    stream.Commit();
+    return offset;
+}
+
 void Rasterizer::ResetBindings(bool is_compute) {
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
@@ -2621,7 +2672,39 @@ bool Rasterizer::IsComputeImageClear(const Pipeline* pipeline) {
 void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Bindings& binding,
                              Shader::PushData& push_data) {
     const u64 alignment = instance.StorageMinAlignment();
+    // sotcport (M3): buffers the shader reads through their address (BufferResource::is_bda):
+    // {address low, address high, size, 0} each, appended to the flatbuf below.
+    auto& bda_slots = bda_slots_per_stage[memo_stage];
+    bda_slots.clear();
     for (const auto& desc : stage.buffers) {
+        if (!desc.is_bda) {
+            continue;
+        }
+        const auto vsharp = desc.GetSharp(stage);
+        // An empty buffer still gets a valid address: the shader reads element 0 and drops it.
+        u64 address = buffer_cache.GetBdaPageTableBuffer()->BufferDeviceAddress();
+        u32 size = 0;
+        if (vsharp.base_address != 0 && vsharp.GetSize() != 0) {
+            const u64 bind_size = BindSize(vsharp.base_address, vsharp.GetSize(), false);
+            const auto [buffer, offset] =
+                buffer_cache.ObtainBuffer(vsharp.base_address, bind_size, false, false, shadow_dispatch);
+            address = buffer->BufferDeviceAddress() + offset;
+            size = static_cast<u32>(std::min<u64>(bind_size, 0xffffffffu));
+            static const bool strict = std::getenv("SOTC_STRICT_BARRIERS") != nullptr;
+            const bool guest = !strict && !diag::On(diag::StrictBarriersOn) && DrawPipe::OnStageB();
+            bound_buffers.emplace_back(buffer, offset, size, vk::AccessFlagBits2::eShaderRead, guest);
+            needs_barrier |= runtime.IsBufferAccessed(buffer, offset, size, false, guest);
+        }
+        bda_slots.push_back(static_cast<u32>(address));
+        bda_slots.push_back(static_cast<u32>(address >> 32));
+        bda_slots.push_back(size);
+        bda_slots.push_back(0);
+    }
+    for (const auto& desc : stage.buffers) {
+        if (desc.is_bda) { // sotcport (M3): no descriptor
+            ++binding.buffer;
+            continue;
+        }
         const auto src_access =
             vk::AccessFlagBits2::eShaderRead |
             (desc.is_written ? vk::AccessFlagBits2::eShaderWrite : vk::AccessFlagBits2::eNone);
@@ -2634,7 +2717,8 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                 bound_buffers.emplace_back(gds_buf, 0, gds_buf->SizeBytes(), src_access);
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
-                const u32 ubo_size = stage.FlatUserData().size() * sizeof(u32);
+                const u32 flat_size = stage.FlatUserData().size() * sizeof(u32);
+                const u32 ubo_size = flat_size + static_cast<u32>(bda_slots.size() * sizeof(u32));
                 // sotcport: SOTC_TRACE_FLATBUF=<shader hash, hex> logs the flattened user data
                 // a shader gets (diagnostics: the native renderer's validation compares it).
                 static const u64 trace_flatbuf = [] {
@@ -2648,8 +2732,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     }
                     LOG_INFO(Render, "flatbuf of {:#x}:{}", stage.pgm_hash, words);
                 }
-                const u64 offset =
-                    vk_buffer.Copy(stage.FlatUserData().data(), ubo_size, alignment);
+                const u64 offset = CopyFlatbuf(stage, bda_slots, alignment);
                 buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
                 if (memo_recording) { // sotcport: see BindMemo
                     bind_memo.dynamics.push_back({static_cast<u32>(buffer_infos.size() - 1), 0,
@@ -2700,23 +2783,7 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             if (vsharp.base_address == 0 || vsharp.GetSize() == 0) {
                 buffer_infos.emplace_back(VK_NULL_HANDLE, 0, VK_WHOLE_SIZE);
             } else {
-                u64 size = memory->ClampRangeSize(vsharp.base_address, vsharp.GetSize());
-                // sotcport: the game binds many read-only buffers without a real size
-                // (num_records ~4 GiB: no bounds on the console), each draw pointing the base at
-                // its own data. Clamped to the end of their mapping, some covered 161 MB and
-                // 2.7 GB of memory, all of it made resident in VRAM and kept up to date with the
-                // CPU's writes: a 4 GB card ran out of VRAM and paged (2026-10-19, GTX 1650). They
-                // get a window from their base instead, far more than a draw reads: Pro mode on
-                // the GTX 1650 27 -> 39 FPS, same image at a still scene.
-                // SOTC_UNBOUNDED_WINDOW=<MB> sets it (0: the whole mapping, as before).
-                static const u64 unbounded_window = [] {
-                    const char* mb = std::getenv("SOTC_UNBOUNDED_WINDOW");
-                    return (mb ? std::strtoull(mb, nullptr, 0) : u64{64}) << 20;
-                }();
-                if (unbounded_window && !diag::On(diag::WholeBuffersOn) && !desc.is_written &&
-                    vsharp.GetSize() >= (u64{1} << 30)) {
-                    size = std::min(size, unbounded_window);
-                }
+                const u64 size = BindSize(vsharp.base_address, vsharp.GetSize(), desc.is_written);
                 if (size != vsharp.GetSize()) {
                     // sotcport: the game binds buffers without a real size (num_records of
                     // ~4 GiB) thousands of times a second; say it once per shader.

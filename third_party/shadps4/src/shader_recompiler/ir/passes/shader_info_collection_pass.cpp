@@ -187,6 +187,20 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
                                                        : Info::ReadConstType::None;
     }
 
+    // sotcport (M3): read-only raw guest buffers are read through their address
+    // (BufferResource::is_bda); their addresses travel in the flatbuf.
+    if (profile.bda_read_buffers) {
+        for (auto& desc : info.buffers) {
+            if (desc.buffer_type == BufferType::Guest && !desc.is_written && !desc.is_formatted) {
+                desc.is_bda = true;
+                info.uses_bda_buffers = true;
+            }
+        }
+        if (info.uses_bda_buffers) {
+            AddFlatbuf(info);
+        }
+    }
+
     if (info.uses_dma) {
         info.buffers.push_back({
             .used_types = IR::Type::U64,

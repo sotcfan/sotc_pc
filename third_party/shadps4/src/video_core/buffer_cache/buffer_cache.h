@@ -143,6 +143,21 @@ public:
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
 
+    /// sotcport (M1, SOTC_BATCH_SYNC=1): uploads everything the CPU wrote that is resident in
+    /// the arenas, at the start of each command buffer (Rasterizer::BeginCommandBuffer). The
+    /// game writes a command buffer's data before submitting it, so its draws then find their
+    /// buffers up to date, and read-only buffers come from the arenas instead of a copy into the
+    /// stream buffer per draw (ObtainBuffer): one upload and one barrier per command buffer
+    /// instead of per draw.
+    void SynchronizeCpuWrites();
+    [[nodiscard]] static bool BatchSync() {
+        static const bool on = [] {
+            const char* env = std::getenv("SOTC_BATCH_SYNC");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
+
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
 

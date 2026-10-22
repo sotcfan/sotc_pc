@@ -548,6 +548,9 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
     if (rasterizer && rasterizer->PendingWriteOverlaps(cmd_begin, dcb.size_bytes())) {
         rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommandsPending);
     }
+    if (rasterizer) {
+        rasterizer->BeginCommandBuffer(); // sotcport: SOTC_BATCH_SYNC
+    }
 
     cblock.Reset();
 
@@ -1302,6 +1305,9 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
     // sotcport (two-stage draw pipeline): see ProcessGraphics.
     if (rasterizer && rasterizer->PendingWriteOverlaps(base_addr, acb_size)) {
         rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommandsPending);
+    }
+    if (rasterizer) {
+        rasterizer->BeginCommandBuffer(); // sotcport: SOTC_BATCH_SYNC
     }
     while (!acb.empty()) {
         ProcessCommands();

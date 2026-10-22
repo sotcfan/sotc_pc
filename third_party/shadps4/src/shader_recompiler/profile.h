@@ -48,6 +48,8 @@ struct Profile {
     bool lower_left_origin_mode{};
     bool needs_manual_interpolation{};
     bool needs_lds_barriers{};
+    /// sotcport (M3): read-only raw guest buffers through their address (BufferResource::is_bda).
+    bool bda_read_buffers{};
     bool needs_buffer_offsets{};
     bool needs_unorm_fixup{};
     bool needs_clip_distance_emulation{};

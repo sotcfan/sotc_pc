@@ -72,7 +72,7 @@ EmitContext::EmitContext(const Profile& profile_, const RuntimeInfo& runtime_inf
                          Bindings& binding_)
     : Sirit::Module(profile_.supported_spirv), info{info_}, runtime_info{runtime_info_},
       profile{profile_}, hw_stage{info.hw_stage}, sw_stage{info.sw_stage}, binding{binding_} {
-    if (info.uses_dma) {
+    if (info.uses_dma || info.uses_bda_buffers) {
         SetMemoryModel(spv::AddressingModel::PhysicalStorageBuffer64, spv::MemoryModel::GLSL450);
     } else {
         SetMemoryModel(spv::AddressingModel::Logical, spv::MemoryModel::GLSL450);
@@ -173,7 +173,7 @@ void EmitContext::DefineArithmeticTypes() {
     if (info.uses_fp64) {
         frexp_result_f64 = Name(TypeStruct(F64[1], S32[1]), "frexp_result_f64");
     }
-    if (info.uses_dma) {
+    if (info.uses_dma || info.uses_bda_buffers) {
         physical_pointer_type_u32 = TypePointer(spv::StorageClass::PhysicalStorageBuffer, U32[1]);
     }
 }
@@ -241,7 +241,7 @@ void EmitContext::DefineBufferProperties() {
         auto& buffer = buffers[i];
         const auto& desc = info.buffers[i];
         const u32 binding = buffer.binding;
-        if (buffer.buffer_type != BufferType::Guest) {
+        if (buffer.buffer_type != BufferType::Guest || buffer.is_bda) {
             continue;
         }
 
@@ -860,6 +860,14 @@ void EmitContext::DefineBuffers() {
             bda_pagetable_index = buffers.size();
         } else if (desc.buffer_type == BufferType::FaultBuffer) {
             fault_buffer_index = buffers.size();
+        }
+
+        // sotcport (M3): read through its address, no descriptor (BufferResource::is_bda).
+        if (desc.is_bda) {
+            auto& spv_buffer = buffers.emplace_back(binding.buffer++, desc.buffer_type);
+            spv_buffer.is_bda = true;
+            spv_buffer.bda_slot = num_bda_buffers++;
+            continue;
         }
 
         // Define aliases depending on the shader usage.

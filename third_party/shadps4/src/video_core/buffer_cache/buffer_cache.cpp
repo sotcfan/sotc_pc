@@ -462,7 +462,10 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }();
     diag::NoteMemoryAccess(is_written ? diag::MemAccess::BufferWritten : diag::MemAccess::BufferRead,
                            device_addr, size); // sotcport (SOTC_MEMORY_TYPES)
-    if (!is_written && size <= stream_threshold && !IsRegionGpuModified(device_addr, size)) {
+    // sotcport: with SOTC_BATCH_SYNC the arenas are up to date at the start of each command
+    // buffer (SynchronizeCpuWrites): read-only buffers are bound from there too.
+    if (!BatchSync() && !is_written && size <= stream_threshold &&
+        !IsRegionGpuModified(device_addr, size)) {
         diag::NoteMemoryAccess(diag::MemAccess::UploadRead, device_addr, size);
         const auto [data, offset] = stream_buffer.Map(size, instance.UniformMinAlignment());
         memory->CopySparseMemory(device_addr, data, size);
@@ -574,6 +577,10 @@ void BufferCache::RewindShadowWrites(VAddr address, u8* data, u64 size) {
 
 void BufferCache::SynchronizeDmaBuffers() {
     fault_process_pending = true;
+    SynchronizeCpuWrites();
+}
+
+void BufferCache::SynchronizeCpuWrites() {
     // sotcport: nothing to do when no memory became CPU-modified since the last time (draws
     // with DMA access come in runs; the scan below walks all resident memory, ~9% of the draw
     // recording thread). Memory made resident counts too (EnsureResident). The mark is read

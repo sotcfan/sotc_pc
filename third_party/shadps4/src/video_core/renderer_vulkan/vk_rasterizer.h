@@ -242,6 +242,11 @@ private:
     /// A task stage B runs in stream order (fences, events): `run` gets a copy of the payload.
     using TaskFn = void (*)(Rasterizer& self, const u8* payload);
     void PostTask(TaskFn run, const void* payload, u32 payload_size);
+public:
+    /// sotcport: the command processor starts reading a command buffer (BufferCache::
+    /// SynchronizeCpuWrites, SOTC_BATCH_SYNC): runs in stage B's order.
+    void BeginCommandBuffer();
+private:
     void NotePendingWrite(VAddr address, u64 size);
     struct PendingFence {
         VAddr address;
@@ -411,6 +416,12 @@ private:
         u64 record_serial = ~u64{0};
     };
     BindMemo bind_memo;
+    /// sotcport (M3): per stage of the draw being bound, the flatbuf tail with the addresses of
+    /// its is_bda buffers (BindBuffers); kept for the next draw that reuses the bindings.
+    std::array<boost::container::small_vector<u32, 32>, 8> bda_slots_per_stage;
+    u64 CopyFlatbuf(const Shader::Info& stage, std::span<const u32> bda_slots, u64 alignment);
+    /// sotcport: the size a V# is bound with (clamped to its mapping; see the window there).
+    u64 BindSize(VAddr address, u64 sharp_size, bool is_written);
 
     /// sotcport: indirect draws chained onto the one before them. The game draws runs of
     /// indirect draws that differ only in where their arguments are: the next 20 bytes of the

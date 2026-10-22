@@ -7,6 +7,7 @@
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
+#include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/texture_cache/blit_helper.h"
 #include "video_core/texture_cache/image.h"
@@ -787,7 +788,8 @@ bool Runtime::IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 
                       (!guest && resource->guest_write_ranges.Overlaps(offset, end));
     if (check_read_access && !has_access) {
         has_access |= resource->read_ranges.Overlaps(offset, end) ||
-                      (!guest && resource->guest_read_ranges.Overlaps(offset, end));
+                      (!guest && (untracked_guest_reads ||
+                                  resource->guest_read_ranges.Overlaps(offset, end)));
     }
     return has_access;
 }
@@ -812,6 +814,16 @@ void Runtime::AccessBuffer(const VideoCore::Buffer* handle, u64 offset, u64 size
     // draw recording thread, 2026-10-19).
     if (handle->untracked_reads && !(src_access & WRITE_MASK)) {
         memory_barrier.srcStageMask |= src_stage;
+        return;
+    }
+    // sotcport (SOTC_BATCH_SYNC): game shaders' reads are not tracked range by range either
+    // (thousands of ranges a frame, ~2% of the draw recording thread): a hazard between two game
+    // shaders is the game's to synchronize anyway (see GuestWritesPending), and anything else
+    // that writes a buffer (uploads, copies, fills, shadow copy results) checks for reads first
+    // (IsBufferAccessed with check_read_access), which then answers yes until the next barrier.
+    if (guest && !(src_access & WRITE_MASK) && VideoCore::BufferCache::BatchSync()) {
+        memory_barrier.srcStageMask |= src_stage;
+        untracked_guest_reads = true;
         return;
     }
     MakeCurrent(handle);
@@ -888,6 +900,7 @@ void Runtime::FlushBarriers() {
         resources[i].guest_write_ranges.Clear();
     }
     guest_writes_pending = false;
+    untracked_guest_reads = false;
     // Measured (2026-10-11, 3 alternating runs each): 3.66 -> 3.54 us per draw+dispatch.
     num_resources = 0;
     resource = nullptr;

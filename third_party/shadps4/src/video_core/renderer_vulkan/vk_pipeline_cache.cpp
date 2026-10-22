@@ -9,6 +9,7 @@
 // sotcport: cache-neutral end
 
 #include "common/hash.h"
+#include "video_core/buffer_cache/buffer_cache.h" // sotcport: BatchSync
 #include "common/io_file.h"
 #include "common/path_util.h"
 #include "core/debug_state.h"
@@ -328,6 +329,12 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
                                       instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .needs_lds_barriers = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary ||
                               instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
+        // sotcport (M3): SOTC_BDA_BUFFERS=1 (needs SOTC_BATCH_SYNC=1: the buffers are bound from
+        // the arenas, kept up to date per command buffer).
+        .bda_read_buffers = VideoCore::BufferCache::BatchSync() && [] {
+            const char* env = std::getenv("SOTC_BDA_BUFFERS");
+            return env && env[0] == '1';
+        }(),
         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,

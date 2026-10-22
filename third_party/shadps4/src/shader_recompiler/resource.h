@@ -91,6 +91,12 @@ struct BufferResource {
     bool is_formatted{};
     SharpFetchPostOp post_op{};
     u32 post_op_dw1_mask{};
+    /// sotcport (M3, Profile::bda_read_buffers): a read-only raw guest buffer the shader reads
+    /// through its GPU address instead of a descriptor. The address and the size in bytes come
+    /// after the flattened user data in the flatbuf, 4 dwords per such buffer in the order of
+    /// `buffers` ({address low, address high, size, 0}); reads past the size give 0, as the
+    /// GCN's range check does. The CPU writes them per draw (Rasterizer::BindBuffers).
+    bool is_bda{};
 
     bool IsSpecial() const noexcept {
         return buffer_type != BufferType::Guest;

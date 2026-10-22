@@ -338,6 +338,8 @@ public:
         BufferType buffer_type;
         std::array<Id, u32(PointerSize::NumClass)> offsets;
         std::array<BufferSpv, u32(PointerType::NumAlias)> aliases;
+        bool is_bda{};   ///< sotcport: see BufferResource::is_bda
+        u32 bda_slot{};  ///< its 4-dword slot after the flattened user data
 
         template <class Self>
         auto& Alias(this Self& self, PointerType alias) {
@@ -361,6 +363,35 @@ public:
     size_t bda_pagetable_index{};
     size_t fault_buffer_index{};
     Id physical_pointer_type_u32;
+    u32 num_bda_buffers{}; ///< sotcport: see BufferResource::is_bda
+    /// sotcport (M3): a read-only block of `type` elements in PhysicalStorageBuffer memory, as
+    /// GLSL's "readonly buffer_reference" (the NonWritable member lets the driver read uniform
+    /// addresses through the scalar cache): {pointer to the block, pointer to an element}, made
+    /// on first use.
+    std::pair<Id, Id> ReadOnlyBlockPointers(Id type, u32 elem_bytes) {
+        for (const auto& [t, pointers] : read_only_blocks) {
+            if (t.value == type.value) {
+                return pointers;
+            }
+        }
+        // Types of their own: Sirit merges equal types, and the plain runtime array and block of
+        // the descriptor buffers are decorated already (and must not become NonWritable). Each
+        // element is wrapped in a struct to make them different.
+        const Id element = TypeStruct(type);
+        MemberDecorate(element, 0, spv::Decoration::Offset, 0U);
+        const Id array = TypeRuntimeArray(element);
+        Decorate(array, spv::Decoration::ArrayStride, elem_bytes);
+        const Id block = TypeStruct(array);
+        Decorate(block, spv::Decoration::Block);
+        MemberDecorate(block, 0, spv::Decoration::Offset, 0U);
+        MemberDecorate(block, 0, spv::Decoration::NonWritable);
+        const std::pair<Id, Id> pointers{
+            TypePointer(spv::StorageClass::PhysicalStorageBuffer, block),
+            TypePointer(spv::StorageClass::PhysicalStorageBuffer, type)};
+        read_only_blocks.emplace_back(type, pointers);
+        return pointers;
+    }
+    boost::container::small_vector<std::pair<Id, std::pair<Id, Id>>, 6> read_only_blocks;
 
     Id sampler_type{};
     Id sampler_pointer_type{};

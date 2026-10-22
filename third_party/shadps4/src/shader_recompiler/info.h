@@ -58,6 +58,7 @@ struct InfoPersistent {
     bool has_fetch_shader{};
     bool has_bitwise_xor{};
     bool uses_dma{};
+    bool uses_bda_buffers{}; ///< sotcport: some buffer has BufferResource::is_bda
 
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
@@ -249,7 +250,10 @@ struct Info : InfoPersistent {
 
     void AddBindings(Backend::Bindings& bnd) const {
         bnd.buffer += buffers.size();
-        bnd.unified += buffers.size() + images.size() + samplers.size();
+        // sotcport (M3): buffers read through their address have no descriptor.
+        const auto descriptors = std::ranges::count_if(
+            buffers, [](const BufferResource& buffer) { return !buffer.is_bda; });
+        bnd.unified += descriptors + images.size() + samplers.size();
     }
 
     void RefreshFlatBuf() {

@@ -115,6 +115,7 @@ private:
         AccessList guest_write_ranges; ///< sotcport: see AccessBuffer
     };
     bool guest_writes_pending = false; ///< sotcport: see GuestWritesPending
+    bool untracked_guest_reads = false; ///< sotcport: see AccessBuffer (SOTC_BATCH_SYNC)
     BufferBarriers* resource{};
     std::vector<BufferBarriers> resources;
     u32 num_resources = 0; ///< sotcport: entries of `resources` in use (see FlushBarriers)
