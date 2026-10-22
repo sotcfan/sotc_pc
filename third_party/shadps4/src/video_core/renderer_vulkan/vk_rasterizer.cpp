@@ -2269,6 +2269,9 @@ void Rasterizer::ReuseBindings(const Pipeline* pipeline) {
         // As BufferCache::ObtainBuffer streams it, then BindBuffers aligns it.
         const auto [data, offset] = stream.Map(dynamic.size, instance.UniformMinAlignment());
         memory->CopySparseMemory(dynamic.address, data, dynamic.size);
+        // sotcport: stage A's shadow copy results ahead of this draw stay unseen, as in
+        // ObtainBuffer's streamed path (this copy had been left out of 5f40c18).
+        RewindShadowWrites(dynamic.address, data, dynamic.size);
         stream.Commit();
         const u64 offset_aligned = Common::AlignDown(offset, alignment);
         const u64 adjust = offset - offset_aligned;
