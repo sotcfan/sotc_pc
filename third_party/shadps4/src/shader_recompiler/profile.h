@@ -50,6 +50,8 @@ struct Profile {
     bool needs_lds_barriers{};
     /// sotcport (M3): read-only raw guest buffers through their address (BufferResource::is_bda).
     bool bda_read_buffers{};
+    /// sotcport (M4): read-only images from the global image table (ImageResource::is_bindless).
+    bool bindless_images{};
     bool needs_buffer_offsets{};
     bool needs_unorm_fixup{};
     bool needs_clip_distance_emulation{};

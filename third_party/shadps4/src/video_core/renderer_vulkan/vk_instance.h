@@ -114,6 +114,15 @@ public:
         return vk12_features.shaderInt8;
     }
 
+    /// sotcport (M4): what the global image table needs (BindlessTable): a sampled image array
+    /// indexed per draw, updated while command buffers that use other entries are pending.
+    bool IsBindlessImagesSupported() const {
+        return features.shaderSampledImageArrayDynamicIndexing &&
+               vk12_features.descriptorBindingSampledImageUpdateAfterBind &&
+               vk12_features.descriptorBindingUpdateUnusedWhilePending &&
+               vk12_features.descriptorBindingPartiallyBound;
+    }
+
     /// Returns true if VK_KHR_maintenance8 is supported
     bool IsMaintenance8Supported() const {
         return maintenance_8;

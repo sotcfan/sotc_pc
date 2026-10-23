@@ -363,6 +363,9 @@ void SetupCapabilities(const Info& info, const Profile& profile, const RuntimeIn
     } else if (stage == SwStage::Geometry && info.stores.GetAny(IR::Attribute::ViewportIndex)) {
         ctx.AddCapability(spv::Capability::MultiViewport);
     }
+    if (info.uses_bindless_images) { // sotcport (M4): the global image table
+        ctx.AddCapability(spv::Capability::SampledImageArrayDynamicIndexing);
+    }
     if (info.uses_dma || info.uses_bda_buffers) {
         ctx.AddCapability(spv::Capability::PhysicalStorageBufferAddresses);
         ctx.AddExtension("SPV_KHR_physical_storage_buffer");

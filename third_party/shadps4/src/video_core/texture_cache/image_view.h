@@ -7,6 +7,7 @@
 #include "video_core/amdgpu/regs_depth.h"
 #include "video_core/amdgpu/resource.h"
 #include "video_core/renderer_vulkan/vk_common.h"
+#include "video_core/renderer_vulkan/vk_bindless_table.h" // sotcport (M4)
 #include "video_core/texture_cache/types.h"
 
 namespace AmdGpu {
@@ -55,6 +56,8 @@ struct ImageView {
 
     ImageViewInfo info;
     vk::UniqueImageView image_view;
+    /// sotcport (M4): this view's entries in the global image table, freed with the view.
+    Vulkan::BindlessEntries bindless;
 };
 
 } // namespace VideoCore

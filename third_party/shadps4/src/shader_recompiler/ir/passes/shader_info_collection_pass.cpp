@@ -201,6 +201,22 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
         }
     }
 
+    // sotcport (M4): read-only images come from the global image table
+    // (ImageResource::is_bindless); their indices travel in the flatbuf. Not storage images
+    // (their layout and descriptor type differ) nor the mip arrays of the storage fallback.
+    if (profile.bindless_images) {
+        for (auto& desc : info.images) {
+            if (!desc.is_written && !desc.is_atomic &&
+                desc.mip_fallback_mode == MipStorageFallbackMode::None) {
+                desc.is_bindless = true;
+                info.uses_bindless_images = true;
+            }
+        }
+        if (info.uses_bindless_images) {
+            AddFlatbuf(info);
+        }
+    }
+
     if (info.uses_dma) {
         info.buffers.push_back({
             .used_types = IR::Type::U64,

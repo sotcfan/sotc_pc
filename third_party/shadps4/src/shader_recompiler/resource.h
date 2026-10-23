@@ -120,6 +120,10 @@ struct BufferResource {
 };
 using BufferResourceList = boost::container::static_vector<BufferResource, NUM_BUFFERS>;
 
+/// sotcport (M4): sampled images in the global image table (ImageResource::is_bindless). Index 0
+/// holds a null descriptor (an image the game left unbound reads as zero, as on the GCN).
+constexpr u32 BINDLESS_IMAGE_TABLE_SIZE = 1u << 16;
+
 enum class MipStorageFallbackMode : u16 {
     None,
     DynamicIndex,
@@ -136,6 +140,12 @@ struct ImageResource {
     u8 constant_mip_index{};
     MipStorageFallbackMode mip_fallback_mode{};
     SharpFetchPostOp post_op{};
+    /// sotcport (M4, Profile::bindless_images): a read-only image the shader takes from the
+    /// global image table (descriptor set 1, binding 0, BINDLESS_IMAGE_TABLE_SIZE sampled
+    /// images) instead of a descriptor of its own. Its index in the table comes after the
+    /// flattened user data and the is_bda buffer slots in the flatbuf, one dword per such image in
+    /// the order of `images`. The CPU writes them per draw (Rasterizer::BindTextures).
+    bool is_bindless{};
 
     constexpr AmdGpu::Image GetSharp(const auto& info) const noexcept {
         AmdGpu::Image image{};

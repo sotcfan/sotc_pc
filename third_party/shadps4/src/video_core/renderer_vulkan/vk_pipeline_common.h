@@ -72,6 +72,7 @@ protected:
     vk::UniqueDescriptorSetLayout desc_layout;
     std::array<const Shader::Info*, Shader::MaxStageTypes> stages{};
     bool uses_push_descriptors{};
+    bool uses_bindless_images{}; ///< sotcport (M4): some stage reads the global image table
     bool is_compute;
 };
 

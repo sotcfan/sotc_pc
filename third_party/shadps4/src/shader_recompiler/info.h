@@ -59,6 +59,7 @@ struct InfoPersistent {
     bool has_bitwise_xor{};
     bool uses_dma{};
     bool uses_bda_buffers{}; ///< sotcport: some buffer has BufferResource::is_bda
+    bool uses_bindless_images{}; ///< sotcport: some image has ImageResource::is_bindless
 
     InfoPersistent() = default;
     InfoPersistent(HwStage hw_stage_, SwStage sw_stage_, u64 pgm_hash_)
@@ -253,7 +254,21 @@ struct Info : InfoPersistent {
         // sotcport (M3): buffers read through their address have no descriptor.
         const auto descriptors = std::ranges::count_if(
             buffers, [](const BufferResource& buffer) { return !buffer.is_bda; });
-        bnd.unified += descriptors + images.size() + samplers.size();
+        // sotcport (M4): nor images from the global image table.
+        const auto image_descriptors = std::ranges::count_if(
+            images, [](const ImageResource& image) { return !image.is_bindless; });
+        bnd.unified += descriptors + image_descriptors + samplers.size();
+    }
+
+    /// sotcport (M3/M4): dwords after the flattened user data in the flatbuf: 4 per is_bda
+    /// buffer, then 1 per is_bindless image.
+    u32 NumBdaBuffers() const {
+        return static_cast<u32>(std::ranges::count_if(
+            buffers, [](const BufferResource& buffer) { return buffer.is_bda; }));
+    }
+    u32 NumBindlessImages() const {
+        return static_cast<u32>(std::ranges::count_if(
+            images, [](const ImageResource& image) { return image.is_bindless; }));
     }
 
     void RefreshFlatBuf() {

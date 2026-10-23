@@ -2110,6 +2110,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
                           stage->samplers.size());
         BindBuffers(*stage, binding, push_data);
         BindTextures(*stage, binding);
+        FinishFlatbuf(*stage); // sotcport (M4)
         uses_dma |= stage->uses_dma;
         ++memo_stage;
     }
@@ -2507,6 +2508,24 @@ u64 Rasterizer::CopyFlatbuf(const Shader::Info& stage, std::span<const u32> bda_
     return offset;
 }
 
+void Rasterizer::FinishFlatbuf(const Shader::Info& stage) {
+    // sotcport (M4): the stage's flatbuf (BindBuffers left its descriptor without an offset):
+    // the flattened user data, the is_bda buffer slots and the image table indices.
+    if (!pending_flatbuf) {
+        return;
+    }
+    const auto [info_index, size] = *pending_flatbuf;
+    pending_flatbuf.reset();
+    auto& vk_buffer = buffer_cache.GetStreamBuffer();
+    const u64 offset =
+        CopyFlatbuf(stage, bda_slots_per_stage[memo_stage], instance.StorageMinAlignment());
+    buffer_infos[info_index].offset = offset;
+    // sotcport: dwords the GPU wrote come from the GPU (Shader::Info::SrtPatch).
+    if (const auto patches = stage.SrtPatches(); !patches.empty()) {
+        PatchFlatUserData(vk_buffer, offset, size, patches);
+    }
+}
+
 void Rasterizer::ResetBindings(bool is_compute) {
     for (auto& image_id : bound_images) {
         texture_cache.GetImage(image_id).binding = {};
@@ -2718,7 +2737,11 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
             } else if (desc.buffer_type == Shader::BufferType::Flatbuf) {
                 auto& vk_buffer = buffer_cache.GetStreamBuffer();
                 const u32 flat_size = stage.FlatUserData().size() * sizeof(u32);
-                const u32 ubo_size = flat_size + static_cast<u32>(bda_slots.size() * sizeof(u32));
+                // sotcport (M4): then the table indices of the is_bindless images, which
+                // BindTextures adds to the tail after this.
+                const u32 tail_dwords =
+                    static_cast<u32>(bda_slots.size()) + stage.NumBindlessImages();
+                const u32 ubo_size = flat_size + tail_dwords * static_cast<u32>(sizeof(u32));
                 // sotcport: SOTC_TRACE_FLATBUF=<shader hash, hex> logs the flattened user data
                 // a shader gets (diagnostics: the native renderer's validation compares it).
                 static const u64 trace_flatbuf = [] {
@@ -2732,15 +2755,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                     }
                     LOG_INFO(Render, "flatbuf of {:#x}:{}", stage.pgm_hash, words);
                 }
-                const u64 offset = CopyFlatbuf(stage, bda_slots, alignment);
-                buffer_infos.emplace_back(vk_buffer.Handle(), offset, ubo_size);
+                // sotcport (M4): copied by FinishFlatbuf, once BindTextures has the indices.
+                buffer_infos.emplace_back(vk_buffer.Handle(), 0, ubo_size);
+                pending_flatbuf = {static_cast<u32>(buffer_infos.size() - 1), ubo_size};
                 if (memo_recording) { // sotcport: see BindMemo
                     bind_memo.dynamics.push_back({static_cast<u32>(buffer_infos.size() - 1), 0,
                                                   0, memo_stage, 0, ubo_size});
-                }
-                // sotcport: dwords the GPU wrote come from the GPU (Shader::Info::SrtPatch).
-                if (const auto patches = stage.SrtPatches(); !patches.empty()) {
-                    PatchFlatUserData(vk_buffer, offset, ubo_size, patches);
                 }
             } else if (desc.buffer_type == Shader::BufferType::ClipPlanes) {
                 // Permutations compiled without enabled planes never read the buffer, so the
@@ -2841,6 +2861,11 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     const u32 first_image_idx = image_infos.size();
     // To emulate storing to explicit mip levels, build a descriptor array with each mip level.
     boost::container::small_vector<u32, 8> image_descriptor_array_sizes;
+    // sotcport (M4): per entry of image_descriptor_array_sizes and per binding, whether it is an
+    // is_bindless image (an index in the flatbuf tail instead of a descriptor).
+    boost::container::small_vector<bool, 8> image_descriptor_bindless;
+    boost::container::small_vector<bool, 16> binding_bindless;
+    auto& flat_tail = bda_slots_per_stage[memo_stage];
 
     u32 num_images{};
     for (const auto& image_desc : stage.images) {
@@ -2859,8 +2884,10 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 image_id = {};
                 desc.type = image_desc.is_written ? VideoCore::TextureCache::BindingType::Storage
                                                   : VideoCore::TextureCache::BindingType::Texture;
+                binding_bindless.push_back(image_desc.is_bindless);
             }
             image_descriptor_array_sizes.push_back(num_bindings);
+            image_descriptor_bindless.push_back(image_desc.is_bindless);
         };
 
         if (tsharp.Address() == 0 || data_fmt == AmdGpu::DataFormat::FormatInvalid) {
@@ -2882,6 +2909,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         const Shader::MipStorageFallbackMode mip_fallback_mode = image_desc.mip_fallback_mode;
 
         for (auto i = 0; i < num_bindings; i++) {
+            binding_bindless.push_back(image_desc.is_bindless); // sotcport (M4)
             auto& [image_id, desc] = image_bindings[num_images++];
             // sotcport: the image found for this T# last time, while the texture cache's
             // registry is the same (FindImage was ~4% of the draw recording thread).
@@ -2932,6 +2960,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
         }
 
         image_descriptor_array_sizes.push_back(num_bindings);
+        image_descriptor_bindless.push_back(image_desc.is_bindless); // sotcport (M4)
     }
 
     // sotcport: FSR (vk_fsr.h). The game's final draw is the pixel shader that draws into the
@@ -2955,7 +2984,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     for (u32 i = 0; i < num_images; ++i) {
         auto& [image_id, desc] = image_bindings[i];
         bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
+        const bool bindless = binding_bindless[i]; // sotcport (M4)
         if (!image_id) {
+            if (bindless) {
+                flat_tail.push_back(0); // the table's null image
+                continue;
+            }
             image_infos.emplace_back(VK_NULL_HANDLE, VK_NULL_HANDLE, vk::ImageLayout::eGeneral);
         } else {
             if (auto& old_image = texture_cache.GetImage(image_id);
@@ -3007,7 +3041,16 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             vk::ImageLayout fsr_layout;
             if (fsr_final_draw && !is_storage && fsr->IsScene(image) &&
                 fsr->ReplaceScene(image_id, fsr_view, fsr_layout)) {
+                if (bindless) { // sotcport (M4): FSR's view is not the texture cache's
+                    flat_tail.push_back(BindlessTable::Get()->Rotating(fsr_view, fsr_layout));
+                    continue;
+                }
                 image_infos.emplace_back(VK_NULL_HANDLE, fsr_view, fsr_layout);
+                continue;
+            }
+            if (bindless) { // sotcport (M4): the view's entry for the layout it is in now
+                flat_tail.push_back(
+                    image_view.bindless.Get(*image_view.image_view, image.backing->state.layout));
                 continue;
             }
             image_infos.emplace_back(VK_NULL_HANDLE, *image_view.image_view,
@@ -3017,7 +3060,12 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
 
     u32 image_info_idx = first_image_idx;
     u32 image_binding_idx = 0;
-    for (u32 array_size : image_descriptor_array_sizes) {
+    for (size_t entry = 0; entry < image_descriptor_array_sizes.size(); ++entry) {
+        const u32 array_size = image_descriptor_array_sizes[entry];
+        if (image_descriptor_bindless[entry]) { // sotcport (M4): no descriptor
+            image_binding_idx += array_size;
+            continue;
+        }
         const auto& [_, desc] = image_bindings[image_binding_idx];
         const bool is_storage = desc.type == VideoCore::TextureCache::BindingType::Storage;
         auto& set_write = set_writes[set_write_index++];

@@ -5,6 +5,7 @@
 
 #include "shader_recompiler/info.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
+#include "video_core/renderer_vulkan/vk_bindless_table.h" // sotcport (M4)
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 
@@ -50,6 +51,9 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
         });
     }
     for (const auto& image : info->images) {
+        if (image.is_bindless) { // sotcport (M4): from the global image table
+            continue;
+        }
         const u32 num_bindings = image.NumBindings(*info);
         bindings.push_back({
             .binding = binding,
@@ -92,10 +96,14 @@ ComputePipeline::ComputePipeline(const Instance& instance, Scheduler& scheduler,
                vk::to_string(descriptor_set_result));
     desc_layout = std::move(descriptor_set);
 
-    const vk::DescriptorSetLayout set_layout = *desc_layout;
+    // sotcport (M4): set 1 is the global image table (BindlessTable), the same in every layout.
+    const std::array<vk::DescriptorSetLayout, 2> set_layouts{
+        *desc_layout, profile.bindless_images ? BindlessTable::Get()->Layout()
+                                              : vk::DescriptorSetLayout{}};
+    uses_bindless_images = info->uses_bindless_images;
     const vk::PipelineLayoutCreateInfo layout_info = {
-        .setLayoutCount = 1U,
-        .pSetLayouts = &set_layout,
+        .setLayoutCount = profile.bindless_images ? 2U : 1U,
+        .pSetLayouts = set_layouts.data(),
         .pushConstantRangeCount = 1U,
         .pPushConstantRanges = &push_constants,
     };

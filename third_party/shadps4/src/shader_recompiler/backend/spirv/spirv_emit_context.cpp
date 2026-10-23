@@ -1007,6 +1007,23 @@ void EmitContext::DefineImagesAndSamplers() {
         const Id sampled_type = data_types[1];
         const Id image_type{ImageType(*this, image_desc, sampled_type)};
 
+        // sotcport (M4): from the global image table, no descriptor of its own.
+        if (image_desc.is_bindless) {
+            images.push_back({
+                .data_types = &data_types,
+                .id = BindlessImageTable(image_type),
+                .sampled_type = TypeSampledImage(image_type),
+                .image_type = image_type,
+                .view_type = sharp.GetViewType(image_desc.is_array),
+                .is_integer = is_integer,
+                .is_storage = false,
+                .mip_fallback_mode = mip_fallback_mode,
+                .is_bindless = true,
+                .bindless_slot = num_bindless_images++,
+            });
+            continue;
+        }
+
         const u32 num_bindings = image_desc.NumBindings(info);
         Id pointee_type = image_type;
         if (mip_fallback_mode == MipStorageFallbackMode::DynamicIndex) {
@@ -1049,6 +1066,38 @@ void EmitContext::DefineImagesAndSamplers() {
         samplers.push_back(id);
         interfaces.push_back(id);
     }
+}
+
+Id EmitContext::BindlessImageTable(Id image_type) {
+    for (const auto& [type, table] : bindless_tables) {
+        if (type.value == image_type.value) {
+            return table;
+        }
+    }
+    // Vulkan lets variables of different image types share a binding: each is used with the
+    // descriptors that match it (the CPU puts each image in the table once per layout).
+    const Id array_type = TypeArray(image_type, ConstU32(BINDLESS_IMAGE_TABLE_SIZE));
+    const Id pointer_type = TypePointer(spv::StorageClass::UniformConstant, array_type);
+    const Id id = AddGlobalVariable(pointer_type, spv::StorageClass::UniformConstant);
+    Decorate(id, spv::Decoration::DescriptorSet, 1U);
+    Decorate(id, spv::Decoration::Binding, 0U);
+    Name(id, fmt::format("{}_image_table{}", hw_stage, bindless_tables.size()));
+    interfaces.push_back(id);
+    bindless_tables.emplace_back(image_type, id);
+    return id;
+}
+
+Id EmitContext::LoadImage(const TextureDefinition& texture) {
+    if (!texture.is_bindless) {
+        return OpLoad(texture.image_type, texture.id);
+    }
+    // The index is the same for the whole draw (dynamically uniform): no NonUniform needed.
+    const u32 slot = info.srt_info.flattened_bufsize_dw + num_bda_buffers * 4 +
+                     texture.bindless_slot;
+    const Id index = EmitFlatbufferLoad(ConstU32(slot));
+    const Id pointer = OpAccessChain(
+        TypePointer(spv::StorageClass::UniformConstant, texture.image_type), texture.id, index);
+    return OpLoad(texture.image_type, pointer);
 }
 
 void EmitContext::DefineSharedMemory() {

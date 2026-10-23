@@ -34,6 +34,15 @@ void Pipeline::BindResources(DescriptorWrites& set_writes,
         cmdbuf.pushConstants(layout, stage_flags, 0u, sizeof(push_data), &push_data);
     });
 
+    // sotcport (M4): the global image table, set 1. Bound per draw: pushing set 0 with another
+    // pipeline's layout (whose set 0 differs) leaves set 1 unbound.
+    if (uses_bindless_images) {
+        const vk::DescriptorSet table = BindlessTable::Get()->Set();
+        scheduler.Record([bind_point, layout, table](vk::CommandBuffer cmdbuf) {
+            cmdbuf.bindDescriptorSets(bind_point, layout, 1, table, {});
+        });
+    }
+
     // Bind descriptor set.
     if (set_writes.empty()) {
         return;

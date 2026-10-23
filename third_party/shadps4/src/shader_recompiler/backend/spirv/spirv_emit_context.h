@@ -308,6 +308,8 @@ public:
         bool is_integer = false;
         bool is_storage = false;
         MipStorageFallbackMode mip_fallback_mode{};
+        bool is_bindless = false; ///< sotcport (M4): `id` is the global image table
+        u32 bindless_slot{};      ///< its dword after the is_bda slots in the flatbuf
     };
 
     enum class PointerType : u32 {
@@ -392,6 +394,15 @@ public:
         return pointers;
     }
     boost::container::small_vector<std::pair<Id, std::pair<Id, Id>>, 6> read_only_blocks;
+
+    /// sotcport (M4): the image a texture instruction uses: its own descriptor, or the entry of
+    /// the global image table whose index the flatbuf holds (ImageResource::is_bindless).
+    Id LoadImage(const TextureDefinition& texture);
+    /// sotcport (M4): the global image table seen as an array of `image_type` (set 1, binding
+    /// 0): one variable per image type, all aliasing the same binding, made on first use.
+    Id BindlessImageTable(Id image_type);
+    boost::container::small_vector<std::pair<Id, Id>, 4> bindless_tables;
+    u32 num_bindless_images{};
 
     Id sampler_type{};
     Id sampler_pointer_type{};

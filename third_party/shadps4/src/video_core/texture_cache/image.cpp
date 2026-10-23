@@ -238,6 +238,18 @@ void Image::GetBarriers(Barriers& barriers, vk::ImageLayout dst_layout, vk::Acce
         (subres_range->base != SubresourceBase{} || subres_range->extent != host_resources);
     const bool partially_transited = !subresource_states.empty();
 
+    // sotcport: the whole image is already in the state asked for, so any part of it is too.
+    // Textures bound with a part of their levels (a T# whose base or last level is not the
+    // image's) otherwise went through the per-subresource loop below on every draw, and kept
+    // per-subresource states from then on (~1% of the draw recording thread, 2026-10-22).
+    constexpr auto write_mask = vk::AccessFlagBits2::eTransferWrite |
+                                vk::AccessFlagBits2::eShaderWrite |
+                                vk::AccessFlagBits2::eMemoryWrite;
+    if (!partially_transited && last_state.layout == dst_layout &&
+        last_state.access_mask == dst_mask && !(last_state.access_mask & write_mask)) {
+        return;
+    }
+
     if (needs_partial_transition || partially_transited) {
         if (!partially_transited) {
             subresource_states.resize(HostLevels() * info.resources.layers);

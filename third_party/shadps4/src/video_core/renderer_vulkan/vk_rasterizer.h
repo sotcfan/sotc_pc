@@ -5,6 +5,7 @@
 
 #include <deque>
 #include <functional>
+#include <optional>
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "common/unique_function.h"
@@ -417,9 +418,15 @@ private:
     };
     BindMemo bind_memo;
     /// sotcport (M3): per stage of the draw being bound, the flatbuf tail with the addresses of
-    /// its is_bda buffers (BindBuffers); kept for the next draw that reuses the bindings.
+    /// its is_bda buffers (BindBuffers), then (M4) the global image table indices of its
+    /// is_bindless images (BindTextures); kept for the next draw that reuses the bindings.
     std::array<boost::container::small_vector<u32, 32>, 8> bda_slots_per_stage;
     u64 CopyFlatbuf(const Shader::Info& stage, std::span<const u32> bda_slots, u64 alignment);
+    /// sotcport (M4): the flatbuf descriptor BindBuffers made for the stage being bound (index
+    /// in buffer_infos, size), copied by FinishFlatbuf once BindTextures has added the image
+    /// table indices to the stage's tail (bda_slots_per_stage).
+    std::optional<std::pair<u32, u32>> pending_flatbuf;
+    void FinishFlatbuf(const Shader::Info& stage);
     /// sotcport: the size a V# is bound with (clamped to its mapping; see the window there).
     u64 BindSize(VAddr address, u64 sharp_size, bool is_written);
 

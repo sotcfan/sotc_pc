@@ -340,6 +340,15 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,
         .supports_shader_stencil_export = instance_.IsShaderStencilExportSupported(),
     };
+    // sotcport (M4): SOTC_BINDLESS_IMAGES=1, read-only images from the global image table
+    // (BindlessTable), made before the cached pipelines are built (their layouts use it).
+    profile.bindless_images = instance.IsBindlessImagesSupported() && [] {
+        const char* env = std::getenv("SOTC_BINDLESS_IMAGES");
+        return env && env[0] == '1';
+    }();
+    if (profile.bindless_images) {
+        bindless_table = std::make_unique<BindlessTable>(instance);
+    }
     WarmUp();
 
     auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
