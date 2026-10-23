@@ -156,13 +156,20 @@ struct ImageDescEntry {
     u64 found_generation = ~u64{0};
     VideoCore::ImageId found_image{};
     ImageDesc found_desc; ///< desc as FindImage left it (overlaps adjust the view)
+    /// sotcport: the view FindTexture gave for found_image and found_desc, while that image has
+    /// the backing it had then (a new backing has views of its own). Views live as long as their
+    /// image, and the image as long as found_generation is current.
+    VideoCore::ImageView* found_view = nullptr;
+    const void* view_backing = nullptr;
 };
 
 ImageDescEntry* CachedImageEntry(const AmdGpu::Image& sharp, const Shader::ImageResource& resource) {
     // A 2-way set-associative table of 4096 with a cheaper multiplicative hash (bbport step 4)
     // was measured slower (3.64 -> 3.71 us per draw, 3 alternating runs each, 2026-10-11): the
     // T# hash is cheap and the bigger table costs more in cache misses.
-    static std::array<ImageDescEntry, 1024> cache{};
+    // sotcport: 4096 since the game binds ~6,300 textures a frame (1024 missed ~7% on
+    // collisions, 2026-10-23).
+    static std::array<ImageDescEntry, 4096> cache{};
     // SOTC_NO_IMAGE_DESC_CACHE=1 builds every description again (diagnostics).
     static const bool disabled = std::getenv("SOTC_NO_IMAGE_DESC_CACHE") != nullptr;
     if (disabled) {
@@ -178,6 +185,7 @@ ImageDescEntry* CachedImageEntry(const AmdGpu::Image& sharp, const Shader::Image
         entry.flags = flags;
         entry.valid = true;
         entry.found_generation = ~u64{0};
+        entry.found_view = nullptr;
         std::construct_at(&entry.desc, sharp, resource);
     }
     return &entry;
@@ -192,6 +200,7 @@ const ImageDesc& CachedImageDesc(const AmdGpu::Image& sharp, const Shader::Image
 }
 
 } // Anonymous namespace
+
 
 struct Rasterizer::StageState {
     AmdGpu::Regs regs;
@@ -2068,12 +2077,25 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         bind_memo.texture_generation == texture_cache.RegistryGeneration() &&
         bind_memo.compute == compute &&
         (!compute || (bind_memo.cpu_marks == cpu_marks && bind_memo.gpu_removals == gpu_removals &&
-                      bind_memo.record_serial == scheduler.RecordSerial() &&
-                      bind_memo.dims == dims));
+                      bind_memo.record_serial == scheduler.RecordSerial()));
     const bool memo_hit = BindKeyMatches(pipeline, memo_eligible) && memo_valid;
-    if (memo_hit) {
-        // The dispatch before, with the same bindings and sizes, was not one of the copies or
-        // clears done another way below (else it would have left no memo).
+    // sotcport: a dispatch of another size reuses the bindings too (the bindings do not depend
+    // on it: ~30 thousand dispatches a second in the forest differed from the one before only
+    // there, each bound in full, ~2 us of the draw recording thread instead of ~0.2). Only the
+    // copies and clears done another way below depend on the size: checked again for it.
+    // SOTC_MEMO_STRICT_DIMS=1: another size binds everything again (as before; A/B).
+    static const bool strict_dims = std::getenv("SOTC_MEMO_STRICT_DIMS") != nullptr;
+    const bool other_size = memo_hit && compute && bind_memo.dims != dims;
+    if (other_size && !strict_dims &&
+        (IsComputeImageCopy(pipeline) || IsComputeMetaClear(pipeline) ||
+         IsComputeImageClear(pipeline))) {
+        bind_memo.packet = ~u64{0};
+        return false;
+    }
+    if (memo_hit && !(other_size && strict_dims)) {
+        bind_memo.dims = dims;
+        // The dispatch before, with the same bindings, was not one of the copies or clears done
+        // another way below (else it would have left no memo); another size was checked above.
         ReuseBindings(pipeline);
         bind_memo.packet = bind_packet;
         return true;
@@ -2706,7 +2728,10 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
         if (vsharp.base_address != 0 && vsharp.GetSize() != 0) {
             const u64 bind_size = BindSize(vsharp.base_address, vsharp.GetSize(), false);
             const auto [buffer, offset] =
-                buffer_cache.ObtainBuffer(vsharp.base_address, bind_size, false, false, shadow_dispatch);
+                // A formatted buffer (SOTC_BDA_FORMATTED) may read an image's memory: as a
+                // texel buffer, ObtainBuffer copies the image there first.
+                buffer_cache.ObtainBuffer(vsharp.base_address, bind_size, false, desc.is_formatted,
+                                          shadow_dispatch);
             address = buffer->BufferDeviceAddress() + offset;
             size = static_cast<u32>(std::min<u64>(bind_size, 0xffffffffu));
             static const bool strict = std::getenv("SOTC_STRICT_BARRIERS") != nullptr;
@@ -2865,6 +2890,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
     // is_bindless image (an index in the flatbuf tail instead of a descriptor).
     boost::container::small_vector<bool, 8> image_descriptor_bindless;
     boost::container::small_vector<bool, 16> binding_bindless;
+    // sotcport: per binding, the T# cache entry its image came from (for its view), if any.
+    boost::container::small_vector<ImageDescEntry*, 16> binding_entries;
     auto& flat_tail = bda_slots_per_stage[memo_stage];
 
     u32 num_images{};
@@ -2885,6 +2912,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 desc.type = image_desc.is_written ? VideoCore::TextureCache::BindingType::Storage
                                                   : VideoCore::TextureCache::BindingType::Texture;
                 binding_bindless.push_back(image_desc.is_bindless);
+                binding_entries.push_back(nullptr);
             }
             image_descriptor_array_sizes.push_back(num_bindings);
             image_descriptor_bindless.push_back(image_desc.is_bindless);
@@ -2919,6 +2947,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                                             !no_lookup && !diag::On(diag::TextureLookupOff)
                                         ? CachedImageEntry(tsharp, image_desc)
                                         : nullptr;
+            binding_entries.push_back(entry);
             if (entry && entry->found_generation == texture_cache.RegistryGeneration()) {
                 desc = entry->found_desc;
                 image_id = entry->found_image;
@@ -3001,7 +3030,27 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             bound_images.emplace_back(image_id);
 
             auto& image = texture_cache.GetImage(image_id);
-            auto& image_view = texture_cache.FindTexture(image_id, desc);
+            // sotcport: the view found last time for this T#'s image, as long as it is still
+            // that image with that backing (FindView compares every view of the image; ~1.3% of
+            // the draw recording thread). Storage bindings mark the image first: not here.
+            ImageDescEntry* entry = binding_entries[i];
+            const bool cached_view = entry && !is_storage && entry->found_view &&
+                                     entry->found_image == image_id &&
+                                     entry->found_generation == texture_cache.RegistryGeneration() &&
+                                     entry->view_backing == image.backing;
+            VideoCore::ImageView* view_ptr;
+            if (cached_view) {
+                texture_cache.UpdateImage(image_id);
+                view_ptr = entry->found_view;
+            } else {
+                view_ptr = &texture_cache.FindTexture(image_id, desc);
+                if (entry && !is_storage && entry->found_image == image_id &&
+                    entry->found_generation == texture_cache.RegistryGeneration()) {
+                    entry->found_view = view_ptr;
+                    entry->view_backing = image.backing;
+                }
+            }
+            auto& image_view = *view_ptr;
             texture_cache.VerifyImage(image_id); // sotcport (SOTC_VERIFY_IMAGES)
             const auto binding = image.binding;
 

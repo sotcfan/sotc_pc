@@ -335,6 +335,11 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
             const char* env = std::getenv("SOTC_BDA_BUFFERS");
             return env && env[0] == '1';
         }(),
+        // sotcport: SOTC_BDA_FORMATTED=1, formatted read-only buffers through their address too.
+        .bda_formatted_buffers = [] {
+            const char* env = std::getenv("SOTC_BDA_FORMATTED");
+            return env && env[0] == '1';
+        }(),
         .needs_buffer_offsets = instance.StorageMinAlignment() > 4,
         .needs_unorm_fixup = instance.GetDriverID() == vk::DriverId::eMesaKosmickrisp,
         .needs_clip_distance_emulation = instance.GetDriverID() == vk::DriverId::eNvidiaProprietary,

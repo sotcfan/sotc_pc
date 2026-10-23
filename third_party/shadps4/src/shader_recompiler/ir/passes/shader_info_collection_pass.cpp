@@ -191,7 +191,10 @@ void CollectShaderInfoPass(IR::Program& program, const Profile& profile) {
     // (BufferResource::is_bda); their addresses travel in the flatbuf.
     if (profile.bda_read_buffers) {
         for (auto& desc : info.buffers) {
-            if (desc.buffer_type == BufferType::Guest && !desc.is_written && !desc.is_formatted) {
+            // sotcport: formatted buffers too with Profile::bda_formatted_buffers: their loads
+            // were lowered to raw ones with the format of their V# (LowerBufferFormatToRaw).
+            if (desc.buffer_type == BufferType::Guest && !desc.is_written &&
+                (!desc.is_formatted || profile.bda_formatted_buffers)) {
                 desc.is_bda = true;
                 info.uses_bda_buffers = true;
             }

@@ -484,7 +484,33 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // sotcport (SOTC_BATCH_READS): a read-only buffer resident before this draw is as up to date
     // as batch sync keeps everything (SynchronizeCpuWrites at the command buffer's start). Not
     // texel buffers (they may stand for an image's memory, SynchronizeMemoryFromImage).
-    if (BatchReads() && !is_written && !is_texel_buffer && !made_resident) {
+    if (BatchReads() && !is_written && !made_resident) {
+        if (!is_texel_buffer) {
+            return {arena, arena->Offset(device_addr)};
+        }
+        // A texel buffer has more to do only where an image or a metadata surface is (its
+        // contents copied here, SynchronizeMemoryFromImage). Formatted buffers read through
+        // their address (SOTC_BDA_FORMATTED) come here for every draw, and almost none lie on
+        // an image: remember the ranges found without one while the texture cache's registry
+        // stays the same.
+        struct NoImage {
+            VAddr address;
+            u32 size;
+            u64 generation;
+        };
+        static thread_local std::array<NoImage, 256> no_image{};
+        auto& known = no_image[((device_addr >> 4) * 0x9E3779B97F4A7C15ull) >> 56];
+        const u64 generation = texture_cache.RegistryGeneration();
+        if (known.address == device_addr && known.size == size &&
+            known.generation == generation) {
+            return {arena, arena->Offset(device_addr)};
+        }
+        if (!texture_cache.IsMeta(device_addr) &&
+            !texture_cache.FindImageFromRange(device_addr, size)) {
+            known = {device_addr, size, generation};
+            return {arena, arena->Offset(device_addr)};
+        }
+        SynchronizeMemoryFromImage(arena, device_addr, size);
         return {arena, arena->Offset(device_addr)};
     }
     // sotcport: the exact range first, then the page state (SynchronizeMemory): an asynchronous
@@ -683,8 +709,8 @@ bool BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
         u64 first = ~u64{0};
         u64 last = 0;
     };
-    static thread_local std::array<KnownResident, 256> known{};
-    auto& hint = known[(first_block * 0x9E3779B97F4A7C15ull) >> 56];
+    static thread_local std::array<KnownResident, 1024> known{};
+    auto& hint = known[(first_block * 0x9E3779B97F4A7C15ull) >> 54];
     if (hint.first <= first_block && last_block <= hint.last) {
         return false;
     }
