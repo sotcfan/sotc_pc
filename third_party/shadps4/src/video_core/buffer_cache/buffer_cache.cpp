@@ -22,6 +22,7 @@
 
 #include <vk_mem_alloc.h>
 #include "perf_temp.h" // sotcport TEMP
+#include "common/thread.h" // sotcport: the upload thread's name
 #include "diag/memory_types.h"
 #include "diag/toggles.h" // sotcport: F7 diagnostics
 
@@ -450,6 +451,9 @@ void BufferCache::DownloadWindows(std::span<const std::pair<VAddr, u64>> windows
     }
 }
 
+// sotcport: SynchronizeMemory hands its copies to the upload thread (AsyncBatchUpload).
+static thread_local bool t_defer_upload = false;
+
 std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 size,
                                                         bool is_written, bool is_texel_buffer,
                                                         bool shadowed) {
@@ -476,7 +480,13 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     const u64 first_block = device_addr >> block_shift;
     const u64 last_block = (device_addr + size - 1) >> block_shift;
     const auto* arena = GetArena(first_block, last_block);
-    EnsureResident(arena, first_block, last_block);
+    const bool made_resident = EnsureResident(arena, first_block, last_block);
+    // sotcport (SOTC_BATCH_READS): a read-only buffer resident before this draw is as up to date
+    // as batch sync keeps everything (SynchronizeCpuWrites at the command buffer's start). Not
+    // texel buffers (they may stand for an image's memory, SynchronizeMemoryFromImage).
+    if (BatchReads() && !is_written && !is_texel_buffer && !made_resident) {
+        return {arena, arena->Offset(device_addr)};
+    }
     // sotcport: the exact range first, then the page state (SynchronizeMemory): an asynchronous
     // readback completing in between (CompleteReadback) only clears the state of pages with no
     // exact range pending, so it cannot clear this write's mark.
@@ -590,6 +600,7 @@ void BufferCache::SynchronizeCpuWrites() {
         return;
     }
     dma_synced_marks = marks;
+    t_defer_upload = AsyncBatchUpload();
     // sotcport: only the high pages marked CPU-dirty since the last time (NoteCpuDirty), where
     // they are resident (what becomes resident is marked too, EnsureResident).
     memory_tracker->TakeCpuDirty([this](VAddr dirty_addr, u64 dirty_size) {
@@ -606,6 +617,7 @@ void BufferCache::SynchronizeCpuWrites() {
                               (end - start) << block_shift, false, false);
         });
     });
+    t_defer_upload = false;
 }
 
 const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
@@ -662,7 +674,26 @@ const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {
     return new_arena;
 }
 
-void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
+bool BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_block) {
+    // sotcport: residency only grows (resident_ranges is never shrunk), so a range this thread
+    // found resident stays so: skip the search of the resident ranges (a binary search in a
+    // vector of a few thousand backings, then the gaps; ~4% of the draw recording thread, the
+    // same buffers bound draw after draw, 2026-10-23).
+    struct KnownResident {
+        u64 first = ~u64{0};
+        u64 last = 0;
+    };
+    static thread_local std::array<KnownResident, 256> known{};
+    auto& hint = known[(first_block * 0x9E3779B97F4A7C15ull) >> 56];
+    if (hint.first <= first_block && last_block <= hint.last) {
+        return false;
+    }
+    const bool made_resident = EnsureResidentSlow(arena, first_block, last_block);
+    hint = {first_block, last_block};
+    return made_resident;
+}
+
+bool BufferCache::EnsureResidentSlow(const Buffer* arena, u64 first_block, u64 last_block) {
     u32 resident_blocks{};
     IntervalList bind_ranges;
     resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64 start, u64 end) {
@@ -671,7 +702,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
     });
 
     if (bind_ranges.Empty()) {
-        return;
+        return false;
     }
 
     const vk::MemoryAllocateFlagsInfo alloc_flags = {
@@ -735,6 +766,7 @@ void BufferCache::EnsureResident(const Buffer* arena, u64 first_block, u64 last_
 
     staging.Flush();
     runtime.CopyBuffer(staging.buffer, bda_pagetable_buffer.get(), copies);
+    return true;
 }
 
 bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 size,
@@ -745,7 +777,20 @@ bool BufferCache::SynchronizeMemory(const Buffer* arena, VAddr device_addr, u32 
         copies.emplace_back(total_size_bytes, addr, size);
         total_size_bytes += size;
     });
-    if (!copies.empty()) {
+    if (!copies.empty() && t_defer_upload) {
+        // sotcport (AsyncBatchUpload): the upload thread fills the staging memory.
+        const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
+        UploadBatch batch{.staging = staging};
+        batch.jobs.reserve(copies.size());
+        for (auto& copy : copies) {
+            diag::NoteMemoryAccess(diag::MemAccess::UploadRead, copy.dstOffset, copy.size);
+            batch.jobs.push_back({copy.dstOffset, staging.mapped + copy.srcOffset, copy.size});
+            copy.srcOffset += staging.offset;
+            copy.dstOffset -= arena->cpu_addr;
+        }
+        QueueUpload(std::move(batch));
+        runtime.CopyBuffer(staging.buffer, arena, copies);
+    } else if (!copies.empty()) {
         const auto staging = staging_pool.Request(total_size_bytes, MemoryType::HostUncached);
         for (auto& copy : copies) {
             diag::NoteMemoryAccess(diag::MemAccess::UploadRead, copy.dstOffset, copy.size);
@@ -822,7 +867,56 @@ bool BufferCache::SynchronizeMemoryFromImage(const Buffer* arena, VAddr device_a
     return true;
 }
 
+bool BufferCache::AsyncBatchUpload() {
+    static const bool on = BatchSync() && [] {
+        const char* env = std::getenv("SOTC_ASYNC_BATCH_UPLOAD");
+        return env && env[0] == '1';
+    }();
+    return on;
+}
+
+void BufferCache::QueueUpload(UploadBatch&& batch) {
+    {
+        std::scoped_lock lock{upload_mutex};
+        if (!upload_thread.joinable()) {
+            upload_thread = std::jthread([this](std::stop_token stop) { UploadThread(stop); });
+        }
+        upload_queue.push_back(std::move(batch));
+        ++uploads_queued;
+    }
+    upload_cv.notify_one();
+}
+
+void BufferCache::UploadThread(std::stop_token stop) {
+    Common::SetCurrentThreadName("sotc:Upload");
+    std::unique_lock lock{upload_mutex};
+    while (true) {
+        if (!upload_cv.wait(lock, stop, [this] { return !upload_queue.empty(); })) {
+            return;
+        }
+        UploadBatch batch = std::move(upload_queue.front());
+        upload_queue.pop_front();
+        lock.unlock();
+        for (const auto& job : batch.jobs) {
+            memory->CopySparseMemory(job.address, job.dst, job.size);
+            RewindShadowWrites(job.address, job.dst, job.size);
+        }
+        batch.staging.Flush();
+        lock.lock();
+        ++uploads_done;
+        upload_done_cv.notify_all();
+    }
+}
+
+void BufferCache::WaitAsyncUploads() {
+    std::unique_lock lock{upload_mutex};
+    upload_done_cv.wait(lock, [this] { return uploads_done == uploads_queued; });
+}
+
 void BufferCache::SubmitPendingArenaBinds(Vulkan::SubmitInfo& info) {
+    // sotcport (AsyncBatchUpload): the GPU copies in this submit read what the upload thread
+    // writes.
+    WaitAsyncUploads();
     if (pending_binds.empty()) {
         return;
     }

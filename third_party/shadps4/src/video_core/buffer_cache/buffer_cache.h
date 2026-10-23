@@ -10,6 +10,7 @@
 #include <deque>
 #include <mutex>
 #include <shared_mutex>
+#include <thread>
 #include <vector>
 #include <boost/container/small_vector.hpp>
 
@@ -157,6 +158,16 @@ public:
         }();
         return on;
     }
+    /// sotcport (SOTC_BATCH_READS=1, with SOTC_BATCH_SYNC=1): read-only buffers already
+    /// resident are not synchronized per draw (ObtainBuffer): what the CPU wrote reaches them at
+    /// the start of the next command buffer, as with everything else under batch sync.
+    [[nodiscard]] static bool BatchReads() {
+        static const bool on = BatchSync() && [] {
+            const char* env = std::getenv("SOTC_BATCH_READS");
+            return env && env[0] == '1';
+        }();
+        return on;
+    }
 
     /// Commits pending sparse buffer memory binds. Must be called before every scheduler submit.
     void SubmitPendingArenaBinds(Vulkan::SubmitInfo& info);
@@ -177,7 +188,9 @@ private:
 
     const Buffer* GetArena(u64 first_block, u64 last_block);
 
-    void EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+    /// Makes the blocks resident; true if some were not (their contents are not uploaded yet).
+    bool EnsureResident(const Buffer* arena, u64 first_block, u64 last_block);
+    bool EnsureResidentSlow(const Buffer* arena, u64 first_block, u64 last_block);
 
     void DownloadMemory(const Buffer* arena, VAddr device_addr, u64 size);
 
@@ -252,6 +265,34 @@ private:
     Vulkan::Scheduler& scheduler;
     Vulkan::Runtime& runtime;
     Vulkan::StagingBufferPool& staging_pool;
+
+    /// sotcport (SOTC_ASYNC_BATCH_UPLOAD=1, with batch sync): the copies of SynchronizeCpuWrites
+    /// from guest memory into staging memory (~7 MB a frame in the forest, ~1 ms of the draw
+    /// recording thread, the critical path) are made by a helper thread. Stage B still decides
+    /// what to upload and records the GPU copies in its order; the GPU only needs the bytes when
+    /// the command buffer is submitted, so every submit waits for the copies handed over before
+    /// it (SubmitPendingArenaBinds). The snapshot is taken a little later than stage B's turn,
+    /// as stage B's own was later than the game's submit.
+    struct UploadJob {
+        VAddr address;
+        u8* dst;
+        u64 size;
+    };
+    struct UploadBatch {
+        std::vector<UploadJob> jobs;
+        Vulkan::StagingBufferRef staging;
+    };
+    [[nodiscard]] static bool AsyncBatchUpload();
+    void QueueUpload(UploadBatch&& batch);
+    void WaitAsyncUploads();
+    void UploadThread(std::stop_token stop);
+    std::mutex upload_mutex;
+    std::condition_variable_any upload_cv;
+    std::condition_variable upload_done_cv;
+    std::deque<UploadBatch> upload_queue;
+    u64 uploads_queued = 0;
+    u64 uploads_done = 0;
+    std::jthread upload_thread;
     AmdGpu::Liverpool* liverpool;
     Core::MemoryManager* memory;
     TextureCache& texture_cache;
