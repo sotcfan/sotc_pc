@@ -154,6 +154,10 @@ struct ImageDescEntry {
     bool valid;
     ImageDesc desc;
     u64 found_generation = ~u64{0};
+    /// sotcport: TextureCache::RangeSignature of found_desc's memory when found: with another
+    /// registry generation the result still holds while the signature is the same (the game
+    /// registers or frees some image almost every frame, and every kept result expired then).
+    u64 found_signature = 0;
     VideoCore::ImageId found_image{};
     ImageDesc found_desc; ///< desc as FindImage left it (overlaps adjust the view)
     /// sotcport: the view FindTexture gave for found_image and found_desc, while that image has
@@ -189,6 +193,22 @@ ImageDescEntry* CachedImageEntry(const AmdGpu::Image& sharp, const Shader::Image
         std::construct_at(&entry.desc, sharp, resource);
     }
     return &entry;
+}
+
+// sotcport: whether the image kept in the entry is still what FindImage would give (see
+// TextureCache::RangeSignature); brings found_generation up to date when it is.
+bool EntryCurrent(ImageDescEntry& entry, VideoCore::TextureCache& texture_cache) {
+    const u64 generation = texture_cache.RegistryGeneration();
+    if (entry.found_generation == generation) {
+        return true;
+    }
+    if (entry.found_generation == ~u64{0} ||
+        entry.found_signature != texture_cache.RangeSignature(entry.found_desc.info.guest_address,
+                                                              entry.found_desc.info.guest_size)) {
+        return false;
+    }
+    entry.found_generation = generation;
+    return true;
 }
 
 const ImageDesc& CachedImageDesc(const AmdGpu::Image& sharp, const Shader::ImageResource& resource) {
@@ -2948,7 +2968,7 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                                         ? CachedImageEntry(tsharp, image_desc)
                                         : nullptr;
             binding_entries.push_back(entry);
-            if (entry && entry->found_generation == texture_cache.RegistryGeneration()) {
+            if (entry && EntryCurrent(*entry, texture_cache)) {
                 desc = entry->found_desc;
                 image_id = entry->found_image;
                 texture_cache.UseFoundImage(image_id);
@@ -2967,6 +2987,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                 image_id = texture_cache.FindImage(desc);
                 if (entry && texture_cache.LastFindWasDirect()) {
                     entry->found_generation = texture_cache.RegistryGeneration();
+                    entry->found_signature = texture_cache.RangeSignature(
+                        desc.info.guest_address, desc.info.guest_size);
                     entry->found_image = image_id;
                     entry->found_desc = desc;
                 }

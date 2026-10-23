@@ -126,6 +126,19 @@ public:
     [[nodiscard]] u64 RegistryGeneration() const noexcept {
         return registry_generation;
     }
+    /// sotcport: the registry, seen from one range of memory: changes whenever an image
+    /// overlapping (the 2 MiB regions of) the range is registered or unregistered. FindImage
+    /// for a description inside the range finds the same image while it is the same. The game
+    /// registers or frees some image almost every frame (~90 times a second in the forest), so
+    /// the global generation alone made kept results expire every frame.
+    [[nodiscard]] u64 RangeSignature(VAddr address, u64 size) const noexcept {
+        u64 sum = 0;
+        const u64 last = (address + std::max<u64>(size, 1) - 1) >> RegionBits;
+        for (u64 region = address >> RegionBits; region <= last; ++region) {
+            sum += region_generations[RegionSlot(region)];
+        }
+        return sum;
+    }
     [[nodiscard]] bool LastFindWasDirect() const noexcept {
         return last_find_direct;
     }
@@ -369,6 +382,19 @@ private:
     }
 
     u64 registry_generation = 0; ///< sotcport: see RegistryGeneration
+    /// sotcport: see RangeSignature. Counters per 2 MiB region, in a hashed table (regions
+    /// sharing a slot only expire each other's results more often).
+    static constexpr u32 RegionBits = 21;
+    static constexpr u64 RegionSlot(u64 region) noexcept {
+        return (region ^ (region >> 16)) & 0xffff;
+    }
+    std::array<u32, 1u << 16> region_generations{};
+    void BumpRegions(VAddr address, u64 size) noexcept {
+        const u64 last = (address + std::max<u64>(size, 1) - 1) >> RegionBits;
+        for (u64 region = address >> RegionBits; region <= last; ++region) {
+            ++region_generations[RegionSlot(region)];
+        }
+    }
     bool last_find_direct = false; ///< sotcport: see LastFindWasDirect
 
     /// Removes image from the cache and schedules it for deletion.
