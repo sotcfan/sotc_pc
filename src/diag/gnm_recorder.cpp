@@ -23,8 +23,11 @@
 #include "common/host_file.h"
 #include "diag/gnm_recorder.h"
 
+#include <pthread.h>
+#include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -37,6 +40,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -851,6 +855,107 @@ void FeedModel(const ObservedCall& call, u64 cursor_before) {
 
 // At a draw packet the graphics registers are compared, at a dispatch packet the compute ones.
 // `indirect`: the draw reads its arguments from memory (only then is the SET_BASE address used).
+// R0 of the native renderer (ESCOPO_ATUAL.md): which registers the draws and dispatches take
+// from the buffers submitted before theirs instead of setting them in their own buffer, and how
+// many different values those inherited registers have. Decides whether a buffer's draws can be
+// turned into Vulkan commands while the game builds it, or only once its place in the
+// submission order is known.
+struct InheritanceTally {
+    u64 calls = 0;                          // draws (or dispatches) seen
+    u64 calls_inheriting = 0;               // with at least one inherited register
+    std::array<u64, render::ModelledCount> inherited{};
+    std::array<std::vector<u32>, render::ModelledCount> values; // distinct values, up to 16
+};
+std::mutex g_inheritance_mutex;
+std::array<InheritanceTally, 2> g_inheritance; // [0] draws, [1] dispatches
+
+void TallyInheritance(const std::bitset<render::ModelledCount>& own,
+                      const render::RegisterSnapshot& snapshot, bool dispatch) {
+    std::scoped_lock lock{g_inheritance_mutex};
+    auto& tally = g_inheritance[dispatch ? 1 : 0];
+    tally.calls++;
+    bool any = false;
+    // Slots of the registers that say what a call reads (values after inheriting).
+    static const auto slot_of = [](u32 index) {
+        for (size_t i = 0; i < render::ModelledCount; i++) {
+            if (render::ModelledRegisters[i].index == index) {
+                return i;
+            }
+        }
+        return render::ModelledCount;
+    };
+    static const size_t rsrc2_cs = slot_of(render::ShBase + 0x213),
+                        rsrc2_ps = slot_of(render::ShBase + 0x0b),
+                        rsrc2_vs = slot_of(render::ShBase + 0x4b),
+                        ps_in_control = slot_of(render::ContextBase + 0x1b6),
+                        target_mask = slot_of(render::ContextBase + 0x08e);
+    const auto value = [&](size_t slot) {
+        return slot < render::ModelledCount && snapshot.known[slot] ? snapshot.values[slot] : 0u;
+    };
+    // Whether the call reads modelled register `index`: user data SGPRs below the stage's
+    // USER_SGPR count (RSRC2 bits 1-5), pixel shader inputs below NUM_INTERP, the registers of
+    // color target slots the target mask enables; everything else counts as read.
+    const auto reads = [&](u32 index) {
+        for (u32 stage = 0; stage < render::ModelledStages; stage++) {
+            const u32 base = render::UserDataBase[stage];
+            if (index >= base && index < base + render::UserDataCount) {
+                const size_t rsrc2 = stage == render::StageCompute ? rsrc2_cs
+                                     : stage == render::StagePixel ? rsrc2_ps
+                                                                   : rsrc2_vs;
+                return index - base < ((value(rsrc2) >> 1) & 0x1f);
+            }
+        }
+        const u32 input_base = render::ContextBase + render::PsInputBase;
+        if (index >= input_base && index < input_base + render::PsInputCount) {
+            return index - input_base < (value(ps_in_control) & 0x3f);
+        }
+        const u32 target_base = render::ContextBase + render::ColorTargetBase;
+        if (index >= target_base && index < target_base + 8 * render::ColorTargetStride) {
+            const u32 slot = (index - target_base) / render::ColorTargetStride;
+            return ((value(target_mask) >> (slot * 4)) & 0xf) != 0;
+        }
+        return true;
+    };
+    for (size_t i = 0; i < render::ModelledCount; i++) {
+        // Only what this kind of call uses: compute registers for dispatches, the rest for
+        // draws; only registers that hold a value after inheriting and that the call reads.
+        if (render::IsComputeRegister(render::ModelledRegisters[i].index) != dispatch ||
+            own[i] || !snapshot.known[i] || !reads(render::ModelledRegisters[i].index)) {
+            continue;
+        }
+        any = true;
+        tally.inherited[i]++;
+        auto& seen = tally.values[i];
+        if (seen.size() < 16 && std::ranges::find(seen, snapshot.values[i]) == seen.end()) {
+            seen.push_back(snapshot.values[i]);
+        }
+    }
+    tally.calls_inheriting += any;
+}
+
+void WriteInheritanceReport(std::FILE* file) {
+    std::scoped_lock lock{g_inheritance_mutex};
+    for (u32 kind = 0; kind < 2; kind++) {
+        const auto& tally = g_inheritance[kind];
+        std::fprintf(file, "\nInherited registers (%s): %llu of %llu take at least one\n",
+                     kind ? "dispatches" : "draws",
+                     static_cast<unsigned long long>(tally.calls_inheriting),
+                     static_cast<unsigned long long>(tally.calls));
+        std::vector<std::pair<u64, size_t>> rows;
+        for (size_t i = 0; i < render::ModelledCount; i++) {
+            if (tally.inherited[i]) {
+                rows.emplace_back(tally.inherited[i], i);
+            }
+        }
+        std::ranges::sort(rows, std::greater{});
+        for (const auto& [count, i] : rows) {
+            std::fprintf(file, "  %6.2f%%  %-34s %zu value(s)%s\n",
+                         100.0 * count / std::max<u64>(1, tally.calls), render::ModelledRegisters[i].name,
+                         tally.values[i].size(), tally.values[i].size() >= 16 ? "+" : "");
+        }
+    }
+}
+
 void CheckState(u64 address, bool dispatch, bool indirect = false, bool compute_queue = false) {
     render::RegisterSnapshot snapshot;
     {
@@ -862,12 +967,14 @@ void CheckState(u64 address, bool dispatch, bool indirect = false, bool compute_
             return;
         }
         snapshot = it->second.snapshot;
+        const auto own = snapshot.known; // what the buffer set itself (R0: inheritance tally)
         // The GPU runs a buffer after it was submitted, so what it inherits is known by now.
         if (const auto inherited = g_inherited.find(it->second.buffer);
             inherited != g_inherited.end()) {
             render::StateModel::Inherit(snapshot, inherited->second);
         }
         g_pending_draws.erase(it);
+        TallyInheritance(own, snapshot, dispatch);
     }
     if (dispatch && NativeValidationEnabled()) {
         // The native renderer runs the same dispatch from this state (before the GPU layer does).
@@ -1640,6 +1747,118 @@ void WriteShaderReports() {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// SOTC_RECORD_GNM=count: the frontier functions hooked with observers that only count the calls,
+// per function and per thread (ESCOPO_ATUAL.md, R0). Two questions for the native renderer's
+// capture: how many calls a frame makes, on which threads, and what the hooks alone cost (the
+// FPS against a run without them).
+
+struct ThreadCounts {
+    // Written only by the owning thread (relaxed load + store: a plain increment, no locked
+    // instruction in the measured path); the report thread reads them.
+    std::array<std::atomic<u64>, FunctionCount> calls{};
+    std::string name;
+};
+
+std::mutex g_count_mutex;
+std::vector<ThreadCounts*> g_count_threads; // never freed: threads come and go, counts stay
+
+ThreadCounts& CountsOfThisThread() {
+    thread_local ThreadCounts* counts = [] {
+        auto* created = new ThreadCounts{};
+        char name[32] = {};
+        pthread_getname_np(pthread_self(), name, sizeof(name));
+        created->name = std::format("{}/{}", name, gettid());
+        std::scoped_lock lock{g_count_mutex};
+        g_count_threads.push_back(created);
+        return created;
+    }();
+    return *counts;
+}
+
+void CountEnter(ObservedCall& call) {
+    auto& counter = CountsOfThisThread().calls[call.id];
+    counter.store(counter.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+}
+
+void CountExit(const ObservedCall&) {}
+
+const CallObserver g_count_observer{CountEnter, CountExit};
+
+// Every 10 s, gnm_counts.txt: per function and per thread, calls per second and per flip over
+// the last interval (the flips are the submitAndFlip calls).
+void CountReportLoop() {
+    const auto path = DataPath("gnm_counts.txt");
+    std::array<u64, FunctionCount> previous{};
+    std::unordered_map<const ThreadCounts*, u64> previous_thread;
+    auto last = std::chrono::steady_clock::now();
+    while (true) {
+        std::this_thread::sleep_for(std::chrono::seconds{10});
+        const auto now = std::chrono::steady_clock::now();
+        const double seconds = std::chrono::duration<double>(now - last).count();
+        last = now;
+        std::array<u64, FunctionCount> totals{};
+        std::vector<std::pair<std::string, u64>> threads;
+        {
+            std::scoped_lock lock{g_count_mutex};
+            for (const ThreadCounts* counts : g_count_threads) {
+                u64 sum = 0;
+                for (size_t i = 0; i < FunctionCount; i++) {
+                    const u64 value = counts->calls[i].load(std::memory_order_relaxed);
+                    totals[i] += value;
+                    sum += value;
+                }
+                threads.emplace_back(counts->name, sum - previous_thread[counts]);
+                previous_thread[counts] = sum;
+            }
+        }
+        size_t flip_index = 0;
+        for (size_t i = 0; i < FunctionCount; i++) {
+            if (Functions[i].role == Role::Flip) {
+                flip_index = i;
+            }
+        }
+        const u64 flips = std::max<u64>(1, totals[flip_index] - previous[flip_index]);
+        std::vector<std::pair<u64, size_t>> rows;
+        u64 all = 0;
+        for (size_t i = 0; i < FunctionCount; i++) {
+            const u64 delta = totals[i] - previous[i];
+            all += delta;
+            rows.emplace_back(delta, i);
+        }
+        previous = totals;
+        std::ranges::sort(rows, std::greater{});
+        std::ranges::sort(threads, [](const auto& a, const auto& b) { return a.second > b.second; });
+        const auto temporary = path.string() + ".tmp";
+        std::FILE* file = std::fopen(temporary.c_str(), "w");
+        if (!file) {
+            continue;
+        }
+        std::fprintf(file, "# %.1f s at %.0f s, %llu flips (%.1f/s); %llu calls (%.0f/s, %.0f per flip)\n",
+                     seconds, Seconds(), static_cast<unsigned long long>(flips), flips / seconds,
+                     static_cast<unsigned long long>(all), all / seconds,
+                     static_cast<double>(all) / flips);
+        std::fprintf(file, "# per function: calls/s, per flip, name\n");
+        for (const auto& [delta, i] : rows) {
+            if (delta == 0) {
+                break;
+            }
+            std::fprintf(file, "%10.0f %9.1f  %s\n", delta / seconds,
+                         static_cast<double>(delta) / flips, Functions[i].name);
+        }
+        std::fprintf(file, "# per thread: calls/s, per flip, thread\n");
+        for (const auto& [name, delta] : threads) {
+            if (delta == 0) {
+                continue;
+            }
+            std::fprintf(file, "%10.0f %9.1f  %s\n", delta / seconds,
+                         static_cast<double>(delta) / flips, name.c_str());
+        }
+        std::fclose(file);
+        std::filesystem::rename(temporary, path);
+    }
+}
+
 void ReportLoop() {
     const auto path = DataPath("gnm_recorder.txt");
     while (true) {
@@ -1647,6 +1866,7 @@ void ReportLoop() {
         const auto temporary = path.string() + ".tmp";
         if (std::FILE* file = std::fopen(temporary.c_str(), "w")) {
             WriteReport(file);
+            WriteInheritanceReport(file);
             if (NativeValidationEnabled()) {
                 WriteNativeValidationReport(file);
             }
@@ -1665,6 +1885,17 @@ void ReportLoop() {
 void InstallGnmRecorder() {
     const char* value = std::getenv("SOTC_RECORD_GNM");
     if (!value || !*value || *value == '0') {
+        return;
+    }
+    if (std::string_view{value} == "count") {
+        std::array<u64, FunctionCount> count_addresses;
+        for (size_t i = 0; i < FunctionCount; i++) {
+            count_addresses[i] = Functions[i].address;
+        }
+        const std::vector<bool> counted = ObserveCalls(count_addresses, &g_count_observer);
+        std::thread{CountReportLoop}.detach();
+        LOG_INFO("Recorder", "counting the calls of {} frontier functions; report in {}",
+                 std::ranges::count(counted, true), DataPath("gnm_counts.txt").string());
         return;
     }
     if (std::getenv("SOTC_TRACE_GNM")) {

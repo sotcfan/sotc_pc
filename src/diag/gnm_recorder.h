@@ -16,6 +16,9 @@
 // shaders, the render target formats — what the translation of a shader depends on besides its
 // code (gnm_shaders.txt to read, gnm_variants.tsv for tools).
 //
+// SOTC_RECORD_GNM=count only counts the calls, per function and per thread (gnm_counts.txt,
+// every 10 s): calls per frame, and the cost of the hooks alone against a run without them.
+//
 // SOTC_RECORD_FRAMES="60,90": also writes the calls of three flip intervals (the engine builds
 // more than one frame at a time, so one interval does not hold a whole frame) after each of
 // those seconds, one line per call made by the game (arguments decoded:
