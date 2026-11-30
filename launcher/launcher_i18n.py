@@ -162,13 +162,14 @@ PT_BR = {
     "Asynchronous readbacks": "Leituras da GPU assíncronas",
     "The game's thread waits for the GPU instead of the command thread.":
         "A thread do jogo espera a GPU no lugar da thread de comandos.",
-    "Faster CPU path (experimental)": "Caminho de CPU mais rápido (experimental)",
+    "Faster CPU path": "Caminho de CPU mais rápido",
     "Batched memory sync, buffers by address, a global image table, write tracking without "
     "signals, lean draws and submission on the recording thread. Needs the two-stage draw "
-    "pipeline; the first run builds new shaders.":
+    "pipeline and Linux 6.7 or later; the first run builds new shaders.":
         "Sincronização de memória em lote, buffers por endereço, tabela global de imagens, "
         "rastreio de escrita sem sinais, desenhos enxutos e envio na thread de gravação. Exige o "
-        "pipeline em dois estágios; a primeira execução monta shaders novos.",
+        "pipeline em dois estágios e Linux 6.7 ou mais novo; a primeira execução monta shaders "
+        "novos.",
     "MangoHud overlay": "Overlay do MangoHud",
     "Shows FPS and frame times (MangoHud must be installed).":
         "Mostra FPS e tempos de quadro (o MangoHud precisa estar instalado).",

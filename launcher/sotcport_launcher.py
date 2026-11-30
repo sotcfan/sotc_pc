@@ -148,7 +148,7 @@ DEFAULTS = {
     "async_shaders": True,
     "draw_pipe": True,
     "async_readback": True,
-    "fast_cpu_path": False,
+    "fast_cpu_path": True,  # played and validated by the user on 2026-11-30
     "mangohud": False,
     # Advanced
     "extra_env": "",
@@ -568,11 +568,12 @@ class LauncherWindow(QMainWindow):
         self.async_readback = self.check(form, "Asynchronous readbacks", "async_readback",
                                          "The game's thread waits for the GPU instead of the "
                                          "command thread.")
-        self.fast_cpu_path = self.check(form, "Faster CPU path (experimental)", "fast_cpu_path",
+        self.fast_cpu_path = self.check(form, "Faster CPU path", "fast_cpu_path",
                                         "Batched memory sync, buffers by address, a global image "
                                         "table, write tracking without signals, lean draws and "
                                         "submission on the recording thread. Needs the two-stage "
-                                        "draw pipeline; the first run builds new shaders.")
+                                        "draw pipeline and Linux 6.7 or later; the first run "
+                                        "builds new shaders.")
         self.mangohud = self.check(form, "MangoHud overlay", "mangohud",
                                    "Shows FPS and frame times (MangoHud must be installed).")
         return page
