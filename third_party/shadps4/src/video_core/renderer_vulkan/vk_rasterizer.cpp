@@ -3601,6 +3601,9 @@ bool Rasterizer::InvalidateMemory(VAddr addr, u64 size, bool assume_locks) {
         // Not GPU mapped memory, can skip invalidation logic entirely.
         return false;
     }
+    if (AmdGpu::g_cpu_write_observer) [[unlikely]] { // sotcport: the native renderer
+        AmdGpu::g_cpu_write_observer(addr, size);
+    }
     buffer_cache.InvalidateMemory(addr, size, assume_locks);
     texture_cache.InvalidateMemory(addr, size);
     return true;

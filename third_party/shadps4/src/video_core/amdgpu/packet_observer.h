@@ -40,4 +40,10 @@ using ProgramObserver = void (*)(u64 hash, const void* walker, u32 flat_dwords,
                                  const void* info);
 inline ProgramObserver g_program_observer = nullptr;
 
+// sotcport: called when the GPU layer learns that the CPU wrote [address, address + size) of
+// memory it tracks (a write fault or a write tracking scan), before it invalidates its copies.
+// The native renderer's memory mirror (shadow mode).
+using CpuWriteObserver = void (*)(u64 address, u64 size);
+inline CpuWriteObserver g_cpu_write_observer = nullptr;
+
 } // namespace AmdGpu

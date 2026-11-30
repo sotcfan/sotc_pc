@@ -277,6 +277,15 @@ bool Device::Initialize() {
             break;
         }
     }
+    for (u32 i = 0; i < memory.memoryTypeCount; i++) {
+        const VkMemoryPropertyFlags flags = memory.memoryTypes[i].propertyFlags;
+        if ((flags & (host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) ==
+            (host | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mapped_vram_type_ = i;
+            mapped_vram_size_ = memory.memoryHeaps[memory.memoryTypes[i].heapIndex].size;
+            break;
+        }
+    }
 
     const VkCommandPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -298,7 +307,18 @@ bool Device::Initialize() {
     return host_memory_type_ != ~0u;
 }
 
+bool Device::CreateMappedVramBuffer(u64 size, HostBuffer& out) {
+    if (mapped_vram_type_ == ~0u) {
+        return false;
+    }
+    return CreateMappedBuffer(size, out, true, mapped_vram_type_);
+}
+
 bool Device::CreateHostBuffer(u64 size, HostBuffer& out, bool device_address) {
+    return CreateMappedBuffer(size, out, device_address, host_memory_type_);
+}
+
+bool Device::CreateMappedBuffer(u64 size, HostBuffer& out, bool device_address, u32 memory_type) {
     out = {};
     const VkBufferCreateInfo info{
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -322,7 +342,7 @@ bool Device::CreateHostBuffer(u64 size, HostBuffer& out, bool device_address) {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
         .pNext = device_address ? &flags : nullptr,
         .allocationSize = requirements.size,
-        .memoryTypeIndex = host_memory_type_,
+        .memoryTypeIndex = memory_type,
     };
     void* data = nullptr;
     if (api_.vkAllocateMemory(device_, &allocate, nullptr, &out.memory) != VK_SUCCESS ||

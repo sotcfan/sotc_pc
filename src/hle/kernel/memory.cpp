@@ -445,6 +445,9 @@ public:
     void SetObserver(GpuMemoryObserver* observer) {
         observer_ = observer;
     }
+    void SetNativeObserver(GpuMemoryObserver* observer) {
+        native_observer_ = observer;
+    }
 
     // ClampToMapped (and BackingAddress through it) runs several times per GPU draw and inside the
     // write tracking fault handler: each thread remembers the last runs of contiguous memory it
@@ -602,6 +605,9 @@ private:
 
     void Notify(void (GpuMemoryObserver::*event)(u64, u64), u64 start, u64 length) {
         if (GpuMemoryObserver* observer = observer_.load()) {
+            (observer->*event)(start, length);
+        }
+        if (GpuMemoryObserver* observer = native_observer_.load()) {
             (observer->*event)(start, length);
         }
     }
@@ -926,6 +932,7 @@ private:
     bool mirror_ = false;
     std::atomic<u64> generation_{0}; // changes with every change to vmas_
     std::atomic<GpuMemoryObserver*> observer_{nullptr};
+    std::atomic<GpuMemoryObserver*> native_observer_{nullptr}; // the native renderer's
 };
 
 MemoryManager& Manager() {
@@ -1046,6 +1053,10 @@ PS4_SYSV_ABI s32 sceKernelBatchMap(BatchMapEntry* entries, s32 count, s32* proce
 
 void SetGpuMemoryObserver(GpuMemoryObserver* observer) {
     Manager().SetObserver(observer);
+}
+
+void SetNativeMemoryObserver(GpuMemoryObserver* observer) {
+    Manager().SetNativeObserver(observer);
 }
 
 u8* BackingAddress(u64 address) {

@@ -130,6 +130,12 @@ public:
 
     // `device_address`: also usable through its device address (vkGetBufferDeviceAddress).
     bool CreateHostBuffer(u64 size, HostBuffer& out, bool device_address = false);
+    // A buffer in video memory the CPU maps too (resizable BAR: DEVICE_LOCAL + HOST_VISIBLE +
+    // HOST_COHERENT), with a device address. The CPU writes it at bus speed and reads it slowly
+    // (uncached): for data the CPU fills and the GPU reads. False if the GPU has no such memory.
+    bool CreateMappedVramBuffer(u64 size, HostBuffer& out);
+    // Video memory the CPU can map: its heap's size (0 when there is none).
+    u64 MappedVramSize() const { return mapped_vram_size_; }
     u64 DeviceAddress(const HostBuffer& buffer);
     void Destroy(HostBuffer& buffer);
     bool CreateImage(const VkImageCreateInfo& info, Image& out);
@@ -146,6 +152,7 @@ public:
 
 private:
     bool Initialize();
+    bool CreateMappedBuffer(u64 size, HostBuffer& out, bool device_address, u32 memory_type);
 
     Api api_;
     VkInstance instance_ = VK_NULL_HANDLE;
@@ -157,6 +164,8 @@ private:
     VkCommandBuffer command_buffer_ = VK_NULL_HANDLE;
     VkFence fence_ = VK_NULL_HANDLE;
     u32 host_memory_type_ = ~0u;
+    u32 mapped_vram_type_ = ~0u; // DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT
+    u64 mapped_vram_size_ = 0;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     float max_anisotropy_ = 1.0f;
     bool has_min_lod_ = false;

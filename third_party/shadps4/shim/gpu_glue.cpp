@@ -1140,6 +1140,20 @@ void SetProgramObserver(ProgramObserver observer) {
     AmdGpu::g_program_observer = reinterpret_cast<AmdGpu::ProgramObserver>(observer);
 }
 
+void SetCpuWriteObserver(CpuWriteObserver observer) {
+    AmdGpu::g_cpu_write_observer = reinterpret_cast<AmdGpu::CpuWriteObserver>(observer);
+}
+
+bool LayerGpuModified(std::uint64_t address, std::uint64_t size) {
+    return Core::g_rasterizer &&
+           Core::g_rasterizer->GetBufferCache().IsRegionGpuModified(address, size);
+}
+
+bool LayerCpuModified(std::uint64_t address, std::uint64_t size) {
+    return Core::g_rasterizer &&
+           Core::g_rasterizer->GetBufferCache().IsRegionCpuModified(address, size);
+}
+
 void ListProgramBuffers(const void* program, const std::uint32_t* flat, std::uint32_t flat_dwords,
                         std::vector<BufferRange>& out) {
     const auto& info = *static_cast<const Shader::Info*>(program);

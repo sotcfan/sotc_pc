@@ -19,6 +19,8 @@
 #include "common/log.h"
 #include "gpu/gpu.h"
 #include "hle/kernel/gpu_memory.h"
+#include "render/native/memory_mirror.h"
+#include "render/vulkan/device.h"
 
 namespace render::native {
 
@@ -914,6 +916,37 @@ private:
                          stage, diff.count, diff.mine, diff.layer);
             }
         }
+        if (mirror) {
+            // N3b: bring the mirror up to date, then compare a sample of the pages the items
+            // used with game memory.
+            const auto flush_start = Clock::now();
+            const u64 flushed = mirror->Flush();
+            const double flush_ms =
+                std::chrono::duration<double, std::milli>(Clock::now() - flush_start).count();
+            // Two samples: pages only read by shaders (the CPU alone writes them), and pages some
+            // shader writes (the layer's readbacks bring GPU data into game memory unreported).
+            for (const bool gpu_written : {false, true}) {
+                std::vector<u64> sample;
+                u64 n = 0;
+                for (const u64 page64k : stats.pages_read) {
+                    if (stats.pages_written.contains(page64k) != gpu_written) {
+                        continue;
+                    }
+                    if ((n++ % 17) == 0 && sample.size() < 192) {
+                        sample.push_back((page64k << 16) + ((n * 4096) & 0xF000));
+                    }
+                }
+                const auto check = mirror->Verify(sample);
+                LOG_INFO("Native",
+                         "mirror: {:.2f} GiB, flushed {:.1f} MiB in {:.1f} ms; {} pages: {} "
+                         "compared, {} different (first {:#x}) + {} where the layer's tracking is "
+                         "off, {} dirty, {} written by the layer's GPU, {} not mirrored",
+                         mirror->Size() / double(1ull << 30), flushed / double(1 << 20), flush_ms,
+                         gpu_written ? "shader-written" : "read-only", check.checked,
+                         check.different, check.first_different, check.different_unprotected,
+                         check.dirty, check.layer_gpu, check.unmirrored);
+            }
+        }
         // The registers that differed most since the last report.
         std::vector<std::pair<u32, Difference>> top(stats.differences.begin(),
                                                     stats.differences.end());
@@ -961,6 +994,7 @@ private:
 
 public:
     bool validate = true; // SOTC_NATIVE=shadow (else decode only: SOTC_NATIVE=frontend)
+    MemoryMirror* mirror = nullptr; // N3b (shadow)
 
 private:
     std::mutex mutex;
@@ -1017,6 +1051,15 @@ void InstallFrontend() {
     g_frontend->validate = name == "shadow";
     if (g_frontend->validate) {
         g_frontend->StartResolver();
+        // N3b: the memory mirror, kept up to date by the layer's write tracking.
+        if (vk::Device* device = vk::Device::Get()) {
+            g_frontend->mirror = MemoryMirror::Create(*device);
+            if (g_frontend->mirror) {
+                gpu::SetCpuWriteObserver([](std::uint64_t address, std::uint64_t size) {
+                    g_frontend->mirror->NoteCpuWrite(address, size);
+                });
+            }
+        }
     }
     gpu::SetSubmitObserver([](u32 queue, u32 vqid, const u32* dcb, u32 dcb_dwords, const u32*,
                               u32) { g_frontend->Submit(queue, vqid, dcb, dcb_dwords); });

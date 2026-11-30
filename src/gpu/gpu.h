@@ -86,6 +86,16 @@ void SetPipelineObserver(PipelineObserver observer);
 using ProgramObserver = void (*)(std::uint64_t hash, const void* walker,
                                  std::uint32_t flat_dwords, const void* info);
 void SetProgramObserver(ProgramObserver observer);
+// `observer` gets every range of game memory the CPU wrote that the GPU layer tracks (a write
+// fault or a tracking scan), from the thread that found it. Set before the game starts.
+using CpuWriteObserver = void (*)(std::uint64_t address, std::uint64_t size);
+void SetCpuWriteObserver(CpuWriteObserver observer);
+// Whether the GPU layer's GPU wrote any of [address, address + size) since the CPU's copy was
+// last brought up to date (the layer's buffer cache). Validation of the native renderer.
+bool LayerGpuModified(std::uint64_t address, std::uint64_t size);
+// Whether the GPU layer holds any of [address, address + size) as written by the CPU and not
+// uploaded yet: its write tracking is off there, so further CPU writes go unreported.
+bool LayerCpuModified(std::uint64_t address, std::uint64_t size);
 // The game memory buffers (V#s) program `info` (from the program observer) reads or writes, for
 // the flattened user data `flat` (`flat_dwords` dwords). Any thread.
 struct BufferRange {

@@ -23,6 +23,8 @@ public:
 };
 
 void SetGpuMemoryObserver(GpuMemoryObserver* observer);
+// The same for the native renderer (src/render/native), told after the GPU layer.
+void SetNativeMemoryObserver(GpuMemoryObserver* observer);
 
 // The same memory through a second mapping that is never protected, so the GPU layer can read
 // and write pages it is tracking. Null if `address` has no physical memory behind it.
