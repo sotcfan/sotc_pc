@@ -296,8 +296,13 @@ struct TranslatedDraw {
 
 // Translates a draw: `packet` is its PM4 packet (DRAW_INDEX_2, DRAW_INDEX_OFFSET_2 or
 // DRAW_INDEX_AUTO; header first). Same thread and limits as TranslateCompute.
+// With `layer_vs` (and `layer_ps`, null for a depth-only draw), the GPU layer's Shader::Info of
+// the draw's programs (from the pipeline observer, on its thread): the shaders are not translated
+// (TranslatedDraw::vs/ps keep only their hashes) and what the state needs from the programs comes
+// from the layer's — the cheap path the native renderer's executor uses.
 bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& out,
-                   std::string& error);
+                   std::string& error, const void* layer_vs = nullptr,
+                   const void* layer_ps = nullptr);
 
 // Translates a compute program for the current contents of game memory (the SPIR-V depends on
 // the descriptors it reads: buffer formats, image types...). Only on the GPU command processor

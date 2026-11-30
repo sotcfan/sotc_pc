@@ -25,6 +25,7 @@
 #include "video_core/amdgpu/resource.h"
 #include "video_core/amdgpu/tiling.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include <optional>
 #include <magic_enum/magic_enum.hpp>
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
@@ -445,7 +446,12 @@ void BuildCommon(Shader::RuntimeInfo& info, const AmdGpu::ShaderProgram& program
 } // namespace
 
 bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& out,
-                   std::string& error) {
+                   std::string& error, const void* layer_vs, const void* layer_ps) {
+    // With the GPU layer's programs (its Shader::Info, from the pipeline observer) the shaders
+    // are not translated: the native renderer runs the layer's own SPIR-V; what the state needs
+    // from the programs (the pixel shader's outputs, the fetch shader) comes from the layer's.
+    const auto* layer_vs_info = static_cast<const Shader::Info*>(layer_vs);
+    const auto* layer_ps_info = static_cast<const Shader::Info*>(layer_ps);
     out = TranslatedDraw{};
     if (state.regs.size() != AmdGpu::Regs::NumRegs) {
         error = "incomplete register file";
@@ -614,6 +620,10 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
         fs.color_buffers = color_buffers;
         fs.clip_distance_emulation = false; // only needed on NVIDIA's driver
 
+        if (layer_vs_info) {
+            mrt_mask = layer_ps_info ? layer_ps_info->mrt_mask : 0u;
+            out.ps.hash = ps_params.hash;
+        } else {
         Shader::Info ps_info{Shader::HwStage::Fragment, Shader::SwStage::Fragment, ps_params};
         Shader::Pools ps_pools;
         const auto ps_ir =
@@ -627,6 +637,7 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
         out.ps.hash = ps_params.hash;
         FillBindings(ps_info, out.ps);
         mrt_mask = ps_info.mrt_mask;
+        }
     }
 
     // PipelineCache::BuildRuntimeInfo, vertex stage.
@@ -646,17 +657,22 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
     sw_vs.tess_emulated_primitive = regs.primitive_type == AmdGpu::PrimitiveType::RectList ||
                                     regs.primitive_type == AmdGpu::PrimitiveType::QuadList;
 
-    Shader::Info vs_info{Shader::HwStage::Vertex, Shader::SwStage::Vertex, vs_params};
-    Shader::Pools vs_pools;
-    const auto vs_ir = Shader::TranslateProgram(vs_params.code, vs_pools, vs_info, vs_runtime, profile);
-    out.vs.spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, vs_runtime, vs_ir, bindings);
-    if (vs_info.translation_failed) {
-        error = "the recompiler could not translate some vertex shader instructions";
-        return false;
+    std::optional<Shader::Info> own_vs_info;
+    if (!layer_vs_info) {
+        own_vs_info.emplace(Shader::HwStage::Vertex, Shader::SwStage::Vertex, vs_params);
+        Shader::Pools vs_pools;
+        const auto vs_ir =
+            Shader::TranslateProgram(vs_params.code, vs_pools, *own_vs_info, vs_runtime, profile);
+        out.vs.spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, vs_runtime, vs_ir, bindings);
+        if (own_vs_info->translation_failed) {
+            error = "the recompiler could not translate some vertex shader instructions";
+            return false;
+        }
+        own_vs_info->RefreshFlatBuf();
+        FillBindings(*own_vs_info, out.vs);
     }
-    vs_info.RefreshFlatBuf();
+    const Shader::Info& vs_info = layer_vs_info ? *layer_vs_info : *own_vs_info;
     out.vs.hash = vs_params.hash;
-    FillBindings(vs_info, out.vs);
     // The user clip planes (Rasterizer::BindBuffers): PA_CL_UCP_n as 6 vec4, read only when
     // enabled.
     for (BufferBinding& binding : out.vs.buffers) {

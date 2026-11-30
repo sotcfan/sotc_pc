@@ -315,6 +315,60 @@ public:
         modules_bytes += spirv.size() * 4;
     }
 
+    void MeasureState(const u64* permutations, const void* const* infos) {
+        const auto start = Clock::now();
+        state_scratch.regs.resize(translate::RegisterCount);
+        gpu::ReadRegisterFile(state_scratch.regs.data());
+        gpu::ReadRenderTargetExtents(state_scratch.cb_extent.data(), state_scratch.db_extent);
+        state_scratch.indirect = false;
+        const u32 opcode = (awaiting_packet[0] >> 8) & 0xFF;
+        if (opcode == op::DrawIndirect || opcode == op::DrawIndexIndirect) {
+            state_scratch.indirect = true;
+            state_scratch.indirect_args = {1, 1, 0, 0, 0}; // the pipeline does not depend on them
+        }
+        const auto read = Clock::now();
+        translate::TranslatedDraw draw;
+        std::string error;
+        const bool ok = translate::TranslateDraw(state_scratch, awaiting_packet, draw, error,
+                                                 infos[Vertex], infos[Fragment]);
+        const auto done = Clock::now();
+        stats.state_read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(read - start).count();
+        stats.state_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(done - read).count();
+        ++stats.state_draws;
+        if (!ok || !draw.skipped.empty()) {
+            ++stats.state_skipped;
+            return;
+        }
+        // What a graphics pipeline depends on (the rest is dynamic state or bindings).
+        u64 hash = permutations[Vertex] * 31 + permutations[Fragment];
+        const auto mix = [&](u64 value) { hash = (hash ^ value) * 0x100000001B3ull; };
+        mix(draw.topology);
+        mix(draw.patch_points);
+        mix(draw.primitive_restart);
+        mix(draw.cull_mode | draw.front_face << 4 | draw.polygon_mode << 8);
+        mix(draw.depth_clamp | draw.depth_clip << 1 | draw.negative_one_to_one << 2 |
+            draw.provoking_last << 3 | draw.depth_bias << 4 | draw.rasterizer_discard << 5);
+        for (const auto& input : draw.vertex_inputs) {
+            mix(input.vk_format | u64{input.stride} << 32);
+            mix(input.per_instance);
+        }
+        for (const auto& c : draw.colors) {
+            mix(c.used ? c.view_format : 0);
+            mix(c.blend | c.src_color << 1 | c.dst_color << 6 | c.color_op << 11 |
+                c.src_alpha << 14 | c.dst_alpha << 19 | c.alpha_op << 24);
+        }
+        mix(draw.depth.used ? draw.depth.image.vk_format : 0);
+        mix(draw.depth.test | draw.depth.write << 1 | draw.depth.compare_op << 2 |
+            draw.depth.stencil << 5 | draw.depth.bounds << 6);
+        mix(draw.depth.front.fail_op | draw.depth.front.pass_op << 3 |
+            draw.depth.front.depth_fail_op << 6 | draw.depth.front.compare_op << 9);
+        mix(draw.depth.back.fail_op | draw.depth.back.pass_op << 3 |
+            draw.depth.back.depth_fail_op << 6 | draw.depth.back.compare_op << 9);
+        mix(draw.logic_op_enable | draw.logic_op << 1);
+        frame_pipelines.insert(hash);
+        all_pipelines.insert(hash);
+    }
+
     // Inputs of a stage: what the layer's GPU wrote comes back into game memory (and so the
     // mirror); images it wrote are taken from it (linear).
     void SyncInputs(Executor::Stage& stage) {
@@ -370,7 +424,8 @@ public:
         }
         translate::TranslatedDraw draw;
         std::string error;
-        if (!translate::TranslateDraw(state, awaiting_packet, draw, error)) {
+        if (!translate::TranslateDraw(state, awaiting_packet, draw, error, infos[Vertex],
+                                      infos[Fragment])) {
             ++draw_results["skip: " + error.substr(0, error.find(" 0x"))];
             return;
         }
@@ -639,6 +694,12 @@ public:
             dispatches_since_sample = 0;
             last_sample = Clock::now();
             SampleDispatch(layer[Compute], permutations[Compute], infos[Compute]);
+        }
+        // N4d (SOTC_NATIVE_STATE=1): the fixed function state of every draw, as the executor
+        // will need it, timed, and the distinct pipelines it makes.
+        if (measure_state && awaiting_draw && layer[Vertex] && !layer[Geometry] && !layer[Hull] &&
+            !layer[Local] && !layer[Export]) {
+            MeasureState(permutations, infos);
         }
         // N4c: and now and then a direct draw of a vertex + pixel shader pipeline.
         const bool direct_draw = awaiting_opcode == op::DrawIndex2 ||
@@ -1515,6 +1576,17 @@ private:
                 }
             }
         }
+        if (measure_state && stats.state_draws) {
+            LOG_INFO("Native",
+                     "state: {} draws, {} skipped; register file read {:.2f} us, state {:.2f} us "
+                     "a draw ({:.1f} ms/s); {} distinct pipelines in 5 s, {} since start",
+                     stats.state_draws, stats.state_skipped,
+                     stats.state_read_ns / 1e3 / stats.state_draws,
+                     stats.state_ns / 1e3 / stats.state_draws,
+                     (stats.state_ns + stats.state_read_ns) / 1e6 / seconds,
+                     frame_pipelines.size(), all_pipelines.size());
+            frame_pipelines.clear();
+        }
         if (executor) {
             u64 runs = 0;
             for (const auto& [what, count] : draw_results) {
@@ -1606,6 +1678,7 @@ private:
         u64 resolved_at_submission = 0, resolved_later = 0, unresolved_at_layer = 0, timed = 0;
         u64 waits_on_registers = 0, unresolved_gpu_label = 0, unresolved_cpu_label = 0;
         u64 speculative_same = 0, speculative_different = 0, walk_faults = 0;
+        u64 state_draws = 0, state_skipped = 0, state_ns = 0, state_read_ns = 0;
         double lead_us = 0, resolve_us = 0;
         u64 buffer_bindings = 0, buffer_bytes = 0, huge_buffers = 0;
         u64 largest_size = 0, largest_address = 0;
@@ -1624,6 +1697,7 @@ public:
     bool validate = true; // SOTC_NATIVE=shadow (else decode only: SOTC_NATIVE=frontend)
     MemoryMirror* mirror = nullptr; // N3b (shadow)
     Executor* executor = nullptr;   // N4b (shadow)
+    bool measure_state = false;     // N4d (SOTC_NATIVE_STATE=1)
     ImageCache* images_cache = nullptr; // N3c (shadow)
 
 private:
@@ -1694,6 +1768,9 @@ private:
     const u32* awaiting_packet = nullptr;
     bool pending_is_draw = false;
     u32 draws_since_sample = 0;
+    // N4d: the state measurement.
+    translate::DrawState state_scratch;
+    std::unordered_set<u64> frame_pipelines, all_pipelines;
     std::map<std::string, u64> draw_results;
     std::map<u64, u64> draw_same_programs;
     std::map<u64, std::pair<u64, u64>> draw_different_programs;
@@ -1733,6 +1810,7 @@ void InstallFrontend() {
     }
     g_frontend = new Frontend{};
     g_frontend->validate = name == "shadow";
+    g_frontend->measure_state = std::getenv("SOTC_NATIVE_STATE") != nullptr;
     crash::AddAccessFaultHandler(WalkFaultHandler, 1000); // after the GPU layer's own
     if (g_frontend->validate) {
         g_frontend->StartResolver();
