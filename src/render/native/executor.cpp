@@ -245,146 +245,85 @@ VkSampler Executor::Sampler(const translate::SamplerBinding& b) {
     return sampler;
 }
 
-const Executor::Pipeline* Executor::ComputePipeline(const translate::TranslatedProgram& program,
-                                                    u64 permutation, std::string& error) {
-    if (const auto it = pipelines.find(permutation); it != pipelines.end()) {
-        return &it->second;
-    }
-    const auto& api = device.api();
-    const VkDevice handle = device.handle();
-    std::vector<u32> spirv;
-    if (!gpu::LoadLayerSpirv(program.hash, permutation, spirv)) {
-        error = "SPIR-V not in the layer's shader cache";
-        return nullptr;
-    }
-    const VkShaderModuleCreateInfo module_info{
-        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-        .codeSize = spirv.size() * 4,
-        .pCode = spirv.data(),
+// What one piece of work binds, gathered stage by stage (BindStage) before set 0 is made.
+struct Executor::Binder {
+    std::vector<VkDescriptorSetLayoutBinding> layout; // set 0's bindings, in order
+    // Per binding: a buffer or an image/sampler descriptor (index into the vectors below).
+    struct Write {
+        VkDescriptorType type;
+        size_t index;
     };
-    VkShaderModule module = VK_NULL_HANDLE;
-    if (api.vkCreateShaderModule(handle, &module_info, nullptr, &module) != VK_SUCCESS) {
-        error = "could not create the shader module";
-        return nullptr;
-    }
-    modules.emplace(permutation, module);
-    // Set 0, as the layer's ComputePipeline: the buffers with descriptors, the images with
-    // descriptors, the samplers.
-    std::vector<VkDescriptorSetLayoutBinding> bindings;
-    for (const auto& buffer : program.buffers) {
-        if (!buffer.bda) {
-            bindings.push_back({static_cast<u32>(bindings.size()),
-                                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT,
-                                nullptr});
-        }
-    }
-    for (const auto& image : program.image_bindings) {
-        if (!image.bindless) {
-            bindings.push_back({static_cast<u32>(bindings.size()),
-                                image.written ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                              : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                                1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-        }
-    }
-    for (size_t s = 0; s < program.sampler_bindings.size(); ++s) {
-        bindings.push_back({static_cast<u32>(bindings.size()), VK_DESCRIPTOR_TYPE_SAMPLER, 1,
-                            VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
-    }
-    Pipeline p;
-    const VkDescriptorSetLayoutCreateInfo set_info{
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = static_cast<u32>(bindings.size()),
-        .pBindings = bindings.data(),
-    };
-    if (api.vkCreateDescriptorSetLayout(handle, &set_info, nullptr, &p.set_layout) != VK_SUCCESS) {
-        error = "could not create the descriptor set layout";
-        return nullptr;
-    }
-    const VkDescriptorSetLayout sets[2] = {p.set_layout, table_layout};
-    const VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(PushData)};
-    const VkPipelineLayoutCreateInfo layout_info{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = 2,
-        .pSetLayouts = sets,
-        .pushConstantRangeCount = 1,
-        .pPushConstantRanges = &push,
-    };
-    if (api.vkCreatePipelineLayout(handle, &layout_info, nullptr, &p.layout) != VK_SUCCESS) {
-        error = "could not create the pipeline layout";
-        return nullptr;
-    }
-    // The GCN code assumes 64-wide waves.
-    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup{
-        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-        .requiredSubgroupSize = 64,
-    };
-    const VkComputePipelineCreateInfo pipeline_info{
-        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-        .stage =
-            {
-                .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-                .pNext = &subgroup,
-                .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-                .module = module,
-                .pName = "main",
-            },
-        .layout = p.layout,
-    };
-    if (api.vkCreateComputePipelines(handle, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
-                                     &p.pipeline) != VK_SUCCESS) {
-        error = "could not create the compute pipeline";
-        return nullptr;
-    }
-    return &pipelines.emplace(permutation, p).first->second;
-}
-
-std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
-    outputs.clear();
-    const auto& program = *d.program;
-    const auto& api = device.api();
-    const VkDevice handle = device.handle();
-    if (!EnsureTable() || !EnsurePageTable()) {
-        return "error: could not make the image table or the page table";
-    }
-    std::string error;
-    const Pipeline* pipeline = ComputePipeline(program, d.permutation, error);
-    if (!pipeline) {
-        return "error: " + error;
-    }
-
-    // Everything made for this run, freed at the end.
-    std::vector<vk::HostBuffer> temporary;
-    struct Written {
-        size_t output;
-        vk::HostBuffer buffer;
-        u64 adjust;
-    };
-    std::vector<Written> written;
-    const auto cleanup = [&] {
-        for (auto& buffer : temporary) {
-            device.Destroy(buffer);
-        }
-        images.Release();
-    };
-    const u64 alignment = device.StorageAlignment();
+    std::vector<Write> writes;
+    std::vector<VkDescriptorBufferInfo> buffers;
+    std::vector<VkDescriptorImageInfo> images;
     PushData push{};
-    std::vector<u32> tail; // BDA slots, then bindless image indices
-    std::vector<VkDescriptorBufferInfo> buffer_infos;
-    std::vector<VkDescriptorImageInfo> image_infos;
-    buffer_infos.reserve(program.buffers.size());
-    image_infos.reserve(program.image_bindings.size() + program.sampler_bindings.size());
-    size_t flatbuf_info = ~size_t{0};
+    u32 buffer_index = 0; // Shader::PushData's buffer counter, across stages
+    // Images to upload before the run: the entry and its linear contents (null: the mirror).
+    std::vector<std::pair<ImageCache::Entry*, const std::vector<u8>*>> uploads;
+    // Window ranges copied into written buffers' own copies before the run.
     struct Copy {
         VkBuffer source;
         u64 offset;
         VkBuffer destination;
         u64 size;
     };
-    std::vector<Copy> copies; // window -> written buffer's copy, before the run
+    std::vector<Copy> copies;
+    struct WrittenBuffer {
+        size_t output;
+        vk::HostBuffer buffer;
+        u64 adjust;
+    };
+    std::vector<WrittenBuffer> written;
+    struct WrittenImage {
+        size_t output;
+        ImageCache::Entry* entry;
+        vk::HostBuffer before, after;
+    };
+    std::vector<WrittenImage> written_images;
+    std::vector<vk::HostBuffer> temporary; // freed after the run
+    std::vector<VkImageView> temporary_views;
 
-    // --- buffers ---------------------------------------------------------------------------
-    for (size_t i = 0; i < program.buffers.size(); ++i) {
-        const auto& b = program.buffers[i];
+    void Add(VkDescriptorType type, VkShaderStageFlags stage, size_t index) {
+        layout.push_back({static_cast<u32>(layout.size()), type, 1, stage, nullptr});
+        writes.push_back({type, index});
+    }
+};
+
+VkShaderModule Executor::Module(const translate::TranslatedProgram& program, u64 permutation,
+                                std::string& error) {
+    if (const auto it = modules.find(permutation); it != modules.end()) {
+        return it->second;
+    }
+    std::vector<u32> spirv;
+    if (!gpu::LoadLayerSpirv(program.hash, permutation, spirv)) {
+        error = "SPIR-V not in the layer's shader cache";
+        return VK_NULL_HANDLE;
+    }
+    const VkShaderModuleCreateInfo info{
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = spirv.size() * 4,
+        .pCode = spirv.data(),
+    };
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (device.api().vkCreateShaderModule(device.handle(), &info, nullptr, &module) !=
+        VK_SUCCESS) {
+        error = "could not create the shader module";
+        return VK_NULL_HANDLE;
+    }
+    modules.emplace(permutation, module);
+    return module;
+}
+
+std::string Executor::BindStage(Binder& binder, const Stage& stage, VkShaderStageFlags stage_bit,
+                                u64 lds_bytes, std::vector<Output>& outputs) {
+    const auto& program = *stage.program;
+    const u64 alignment = device.StorageAlignment();
+    std::vector<u32> tail; // BDA slots, then bindless image indices
+    size_t flatbuf = ~size_t{0};
+
+    // --- buffers (Rasterizer::BindBuffers) ----------------------------------------------------
+    for (const auto& b : program.buffers) {
+        const u32 push_index = binder.buffer_index++;
         if (b.bda) {
             u64 address = 0;
             u32 size = 0;
@@ -407,7 +346,7 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
         switch (b.kind) {
         case translate::BufferKind::Guest: {
             if (!b.address || !b.size) {
-                buffer_infos.push_back({VK_NULL_HANDLE, 0, VK_WHOLE_SIZE});
+                binder.buffers.push_back({VK_NULL_HANDLE, 0, VK_WHOLE_SIZE});
                 break;
             }
             const u64 size = b.written ? b.size : std::min(b.size, UnboundedWindow);
@@ -417,157 +356,150 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
             u64 offset;
             if (size + adjust > MemoryMirror::MaxRange ||
                 !mirror.Locate(aligned, size + adjust, window, offset)) {
-                cleanup();
                 return std::format("skip: buffer {:#x}+{:#x} not in the mirror", b.address, size);
             }
-            push.buf_offsets[i] = static_cast<u8>(adjust);
+            binder.push.buf_offsets[push_index] = static_cast<u8>(adjust);
             if (b.written) {
                 // A copy of its own: the run's result is read back; the mirror keeps game memory.
                 vk::HostBuffer copy;
                 if (!device.CreateHostBuffer(size + adjust, copy)) {
-                    cleanup();
                     return "error: no buffer for a written range";
                 }
-                temporary.push_back(copy);
-                copies.push_back({window, offset, copy.buffer, size + adjust});
+                binder.temporary.push_back(copy);
+                binder.copies.push_back({window, offset, copy.buffer, size + adjust});
                 outputs.push_back({.address = b.address, .size = size});
-                written.push_back({outputs.size() - 1, copy, adjust});
-                buffer_infos.push_back({copy.buffer, 0, size + adjust});
+                binder.written.push_back({outputs.size() - 1, copy, adjust});
+                binder.buffers.push_back({copy.buffer, 0, size + adjust});
             } else {
-                buffer_infos.push_back({window, offset, size + adjust});
+                binder.buffers.push_back({window, offset, size + adjust});
             }
             break;
         }
         case translate::BufferKind::Flatbuf:
-            flatbuf_info = buffer_infos.size();
-            buffer_infos.push_back({}); // below, once the tail is known
+            flatbuf = binder.buffers.size();
+            binder.buffers.push_back({}); // below, once the tail is known
             break;
         case translate::BufferKind::PageTable:
-            buffer_infos.push_back({page_table.buffer, 0, page_table.size});
+            binder.buffers.push_back({page_table.buffer, 0, page_table.size});
             break;
         case translate::BufferKind::FaultBuffer:
-            buffer_infos.push_back({fault_buffer.buffer, 0, fault_buffer.size});
+            binder.buffers.push_back({fault_buffer.buffer, 0, fault_buffer.size});
             break;
         case translate::BufferKind::SharedMemory: {
-            const u64 size =
-                std::max<u64>(u64{d.lds_bytes} * d.groups[0] * d.groups[1] * d.groups[2], 4);
+            const u64 size = std::max<u64>(lds_bytes, 4);
             vk::HostBuffer lds;
             if (!device.CreateHostBuffer(size, lds)) {
-                cleanup();
                 return "error: no shared memory buffer";
             }
-            temporary.push_back(lds);
+            binder.temporary.push_back(lds);
             std::memset(lds.data, 0, size);
-            buffer_infos.push_back({lds.buffer, 0, size});
+            binder.buffers.push_back({lds.buffer, 0, size});
             break;
         }
-        case translate::BufferKind::Inline: // the user clip planes: compute never reads them
-            buffer_infos.push_back({VK_NULL_HANDLE, 0, VK_WHOLE_SIZE});
+        case translate::BufferKind::Inline: // user clip planes: a null descriptor, as the layer
+                                            // binds when none are enabled
+            binder.buffers.push_back({VK_NULL_HANDLE, 0, VK_WHOLE_SIZE});
             break;
         default:
-            cleanup();
             return std::format("skip: special buffer {}", b.name);
         }
+        binder.Add(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stage_bit, binder.buffers.size() - 1);
     }
 
-    // --- images ----------------------------------------------------------------------------
-    std::vector<std::pair<ImageCache::Entry*, size_t>> uploads; // entry, binding index
-    std::vector<bool> storage_slots; // per image descriptor: a storage image
-    struct WrittenImage {
-        size_t output;
-        ImageCache::Entry* entry;
-        vk::HostBuffer before, after;
-    };
-    std::vector<WrittenImage> written_images;
-    std::vector<VkDescriptorImageInfo> table_free_infos;
+    // --- images (Rasterizer::BindTextures) ----------------------------------------------------
     for (size_t j = 0; j < program.image_bindings.size(); ++j) {
         const auto& b = program.image_bindings[j];
+        const VkDescriptorType type =
+            b.written ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         if (!b.address) {
             if (b.bindless) {
                 tail.push_back(0); // the table's null image
             } else {
-                image_infos.push_back({VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL});
+                binder.images.push_back({VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL});
+                binder.Add(type, stage_bit, binder.images.size() - 1);
             }
             continue;
         }
         if (b.per_mip_descriptors) {
-            cleanup();
             return "skip: per-mip image descriptors";
         }
-        if ((b.written || b.storage) && (b.block || b.depth_image)) {
-            cleanup();
+        if (b.written && (b.block || b.depth_image)) {
             return "skip: storage image of a compressed or depth format";
         }
         ImageCache::Entry* entry = images.Get(b);
         if (!entry) {
-            cleanup();
             return "skip: image could not be made";
         }
-        uploads.emplace_back(entry, j);
+        const bool from_layer = j < stage.layer_images.size() && !stage.layer_images[j].empty();
+        binder.uploads.emplace_back(entry, from_layer ? &stage.layer_images[j] : nullptr);
         const VkImageView view = View(entry, b);
         if (!view) {
-            cleanup();
             return "error: could not make an image view";
         }
         if (b.bindless) {
             tail.push_back(TableIndex(view));
         } else {
-            image_infos.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
-            storage_slots.push_back(b.written); // as the layout (the layer's ComputePipeline)
+            binder.images.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
+            binder.Add(type, stage_bit, binder.images.size() - 1);
         }
         if (b.written) {
             // Read back before and after the run.
             vk::HostBuffer before, after;
             if (!device.CreateHostBuffer(b.guest_size, before) ||
                 !device.CreateHostBuffer(b.guest_size, after)) {
-                cleanup();
                 return "error: no image readback buffer";
             }
             std::memset(before.data, 0, b.guest_size);
             std::memset(after.data, 0, b.guest_size);
-            temporary.push_back(before);
-            temporary.push_back(after);
-            Output& output = outputs.emplace_back();
-            output.address = b.address;
-            output.size = b.guest_size;
-            output.image = true;
-            output.binding = b;
-            written_images.push_back({outputs.size() - 1, entry, before, after});
+            binder.temporary.push_back(before);
+            binder.temporary.push_back(after);
+            outputs.push_back({.address = b.address, .size = b.guest_size, .image = true,
+                               .binding = b});
+            binder.written_images.push_back({outputs.size() - 1, entry, before, after});
         }
     }
-    const size_t first_sampler = image_infos.size();
     for (const auto& b : program.sampler_bindings) {
         const VkSampler sampler = Sampler(b);
         if (!sampler) {
-            cleanup();
             return "error: could not make a sampler";
         }
-        image_infos.push_back({sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+        binder.images.push_back({sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+        binder.Add(VK_DESCRIPTOR_TYPE_SAMPLER, stage_bit, binder.images.size() - 1);
     }
 
-    // --- the flatbuf: the flattened user data, the BDA slots, the bindless indices -----------
-    if (flatbuf_info != ~size_t{0}) {
-        const u64 size = (program.flatbuf.size() + tail.size()) * 4;
+    // --- the flatbuf: the flattened user data, the BDA slots, the bindless indices -------------
+    if (flatbuf != ~size_t{0}) {
+        const u64 size = std::max<u64>((program.flatbuf.size() + tail.size()) * 4, 4);
         vk::HostBuffer flat;
-        if (!device.CreateHostBuffer(std::max<u64>(size, 4), flat)) {
-            cleanup();
+        if (!device.CreateHostBuffer(size, flat)) {
             return "error: no flatbuf";
         }
-        temporary.push_back(flat);
+        binder.temporary.push_back(flat);
         std::memcpy(flat.data, program.flatbuf.data(), program.flatbuf.size() * 4);
         std::memcpy(flat.data + program.flatbuf.size() * 4, tail.data(), tail.size() * 4);
-        buffer_infos[flatbuf_info] = {flat.buffer, 0, std::max<u64>(size, 4)};
+        binder.buffers[flatbuf] = {flat.buffer, 0, size};
     }
+    return "";
+}
 
-    // --- set 0 -------------------------------------------------------------------------------
-    const u32 buffer_count = static_cast<u32>(buffer_infos.size());
-    const u32 image_count = static_cast<u32>(first_sampler);
-    const u32 sampler_count = static_cast<u32>(image_infos.size() - first_sampler);
+bool Executor::MakeSet(Binder& binder, VkDescriptorSetLayout& layout, VkDescriptorPool& pool,
+                       VkDescriptorSet& set) {
+    const auto& api = device.api();
+    const VkDevice handle = device.handle();
+    const VkDescriptorSetLayoutCreateInfo layout_info{
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = static_cast<u32>(binder.layout.size()),
+        .pBindings = binder.layout.data(),
+    };
+    if (api.vkCreateDescriptorSetLayout(handle, &layout_info, nullptr, &layout) != VK_SUCCESS) {
+        return false;
+    }
+    const u32 count = std::max<u32>(static_cast<u32>(binder.layout.size()), 1);
     const VkDescriptorPoolSize sizes[4] = {
-        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max(buffer_count, 1u)},
-        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, std::max(image_count, 1u)},
-        {VK_DESCRIPTOR_TYPE_SAMPLER, std::max(sampler_count, 1u)},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(image_count, 1u)},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, count},
+        {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, count},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, count},
+        {VK_DESCRIPTOR_TYPE_SAMPLER, count},
     };
     const VkDescriptorPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
@@ -575,128 +507,735 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
         .poolSizeCount = 4,
         .pPoolSizes = sizes,
     };
-    VkDescriptorPool pool = VK_NULL_HANDLE;
-    VkDescriptorSet set = VK_NULL_HANDLE;
     if (api.vkCreateDescriptorPool(handle, &pool_info, nullptr, &pool) != VK_SUCCESS) {
-        cleanup();
-        return "error: no descriptor pool";
+        return false;
     }
     const VkDescriptorSetAllocateInfo allocate{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = pool,
         .descriptorSetCount = 1,
-        .pSetLayouts = &pipeline->set_layout,
+        .pSetLayouts = &layout,
     };
     if (api.vkAllocateDescriptorSets(handle, &allocate, &set) != VK_SUCCESS) {
-        api.vkDestroyDescriptorPool(handle, pool, nullptr);
-        cleanup();
-        return "error: no descriptor set";
+        return false;
     }
     std::vector<VkWriteDescriptorSet> writes;
-    u32 binding = 0;
-    for (const auto& info : buffer_infos) {
-        writes.push_back({.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                          .dstSet = set,
-                          .dstBinding = binding++,
-                          .descriptorCount = 1,
-                          .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                          .pBufferInfo = &info});
-    }
-    for (size_t k = 0; k < image_infos.size(); ++k) {
-        writes.push_back({.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                          .dstSet = set,
-                          .dstBinding = binding++,
-                          .descriptorCount = 1,
-                          .descriptorType = k >= first_sampler ? VK_DESCRIPTOR_TYPE_SAMPLER
-                                            : storage_slots[k] ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                                                               : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
-                          .pImageInfo = &image_infos[k]});
+    for (u32 i = 0; i < binder.writes.size(); ++i) {
+        const auto& w = binder.writes[i];
+        VkWriteDescriptorSet write{
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = set,
+            .dstBinding = i,
+            .descriptorCount = 1,
+            .descriptorType = w.type,
+        };
+        if (w.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+            write.pBufferInfo = &binder.buffers[w.index];
+        } else {
+            write.pImageInfo = &binder.images[w.index];
+        }
+        writes.push_back(write);
     }
     api.vkUpdateDescriptorSets(handle, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
+    return true;
+}
 
-    // --- run ---------------------------------------------------------------------------------
+bool Executor::MakeLayout(VkDescriptorSetLayout set_layout, VkShaderStageFlags push_stages,
+                          VkPipelineLayout& layout) {
+    const VkDescriptorSetLayout sets[2] = {set_layout, table_layout};
+    const VkPushConstantRange push{push_stages, 0, sizeof(PushData)};
+    const VkPipelineLayoutCreateInfo info{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 2,
+        .pSetLayouts = sets,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &push,
+    };
+    return device.api().vkCreatePipelineLayout(device.handle(), &info, nullptr, &layout) ==
+           VK_SUCCESS;
+}
+
+namespace {
+
+// Records the uploads and the "before" readbacks of what a binder gathered, ready for the work.
+template <typename Binder>
+bool RecordInputs(const vk::Api& api, VkCommandBuffer cmd, ImageCache& images, Binder& binder) {
+    bool uploaded = true;
+    for (const auto& [entry, linear] : binder.uploads) {
+        uploaded &= linear ? images.RecordUploadLinear(cmd, *entry, *linear)
+                           : images.RecordUpload(cmd, *entry);
+    }
+    for (const auto& copy : binder.copies) {
+        const VkBufferCopy region{copy.offset, 0, copy.size};
+        api.vkCmdCopyBuffer(cmd, copy.source, copy.destination, 1, &region);
+    }
+    const VkMemoryBarrier uploaded_barrier{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_INDEX_READ_BIT,
+    };
+    api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &uploaded_barrier, 0,
+                             nullptr, 0, nullptr);
+    for (const auto& w : binder.written_images) {
+        images.RecordReadback(cmd, *w.entry, w.before);
+    }
+    if (!binder.written_images.empty()) {
+        api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 0,
+                                 nullptr);
+    }
+    return uploaded;
+}
+
+// Records the readbacks after the work: written images, then everything visible to the host.
+template <typename Binder>
+void RecordOutputs(const vk::Api& api, VkCommandBuffer cmd, ImageCache& images, Binder& binder) {
+    const VkMemoryBarrier written{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT,
+    };
+    api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+                             &written, 0, nullptr, 0, nullptr);
+    for (const auto& w : binder.written_images) {
+        images.RecordReadback(cmd, *w.entry, w.after);
+    }
+    const VkMemoryBarrier host{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                             1, &host, 0, nullptr, 0, nullptr);
+}
+
+} // namespace
+
+std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
+    outputs.clear();
+    const auto& api = device.api();
+    const VkDevice handle = device.handle();
+    if (!EnsureTable() || !EnsurePageTable()) {
+        return "error: could not make the image table or the page table";
+    }
+    Binder binder;
+    const auto cleanup = [&] {
+        for (auto& buffer : binder.temporary) {
+            device.Destroy(buffer);
+        }
+        images.Release();
+    };
+    const u64 lds = u64{d.lds_bytes} * d.groups[0] * d.groups[1] * d.groups[2];
+    if (std::string result = BindStage(binder, d.stage, VK_SHADER_STAGE_COMPUTE_BIT, lds, outputs);
+        !result.empty()) {
+        cleanup();
+        return result;
+    }
+    // The pipeline, kept by permutation (its layout follows from the program).
+    std::string error;
+    Pipeline* pipeline = nullptr;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (!MakeSet(binder, set_layout, pool, set)) {
+        cleanup();
+        return "error: could not make set 0";
+    }
+    if (const auto it = pipelines.find(d.stage.permutation); it != pipelines.end()) {
+        pipeline = &it->second;
+        api.vkDestroyDescriptorSetLayout(handle, set_layout, nullptr); // the kept one matches
+    } else {
+        const VkShaderModule module = Module(*d.stage.program, d.stage.permutation, error);
+        Pipeline p;
+        p.set_layout = set_layout;
+        if (!module || !MakeLayout(set_layout, VK_SHADER_STAGE_COMPUTE_BIT, p.layout)) {
+            api.vkDestroyDescriptorPool(handle, pool, nullptr);
+            cleanup();
+            return "error: " + (error.empty() ? std::string{"no pipeline layout"} : error);
+        }
+        // The GCN code assumes 64-wide waves.
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .requiredSubgroupSize = 64,
+        };
+        const VkComputePipelineCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+            .stage =
+                {
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                    .pNext = &subgroup,
+                    .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+                    .module = module,
+                    .pName = "main",
+                },
+            .layout = p.layout,
+        };
+        if (api.vkCreateComputePipelines(handle, VK_NULL_HANDLE, 1, &info, nullptr,
+                                         &p.pipeline) != VK_SUCCESS) {
+            api.vkDestroyDescriptorPool(handle, pool, nullptr);
+            cleanup();
+            return "error: could not create the compute pipeline";
+        }
+        pipeline = &pipelines.emplace(d.stage.permutation, p).first->second;
+    }
+
     bool uploaded = true;
     const bool ran = device.Run([&](VkCommandBuffer cmd) {
-        for (const auto& [entry, j] : uploads) {
-            const bool from_layer = j < d.layer_images.size() && !d.layer_images[j].empty();
-            uploaded &= from_layer ? images.RecordUploadLinear(cmd, *entry, d.layer_images[j])
-                                   : images.RecordUpload(cmd, *entry);
-        }
-        for (const Copy& copy : copies) {
-            const VkBufferCopy region{copy.offset, 0, copy.size};
-            api.vkCmdCopyBuffer(cmd, copy.source, copy.destination, 1, &region);
-        }
-        if (!written_images.empty()) {
-            const VkMemoryBarrier uploaded_barrier{
-                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            };
-            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &uploaded_barrier, 0,
-                                     nullptr, 0, nullptr);
-            for (const auto& w : written_images) {
-                images.RecordReadback(cmd, *w.entry, w.before);
-            }
-        }
-        const VkMemoryBarrier ready{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        };
-        api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT |
-                                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &ready, 0, nullptr, 0,
-                                 nullptr);
+        uploaded = RecordInputs(api, cmd, images, binder);
         api.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->pipeline);
         const VkDescriptorSet sets[2] = {set, table};
         api.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline->layout, 0, 2,
                                     sets, 0, nullptr);
         api.vkCmdPushConstants(cmd, pipeline->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                               sizeof(push), &push);
+                               sizeof(binder.push), &binder.push);
         api.vkCmdDispatch(cmd, d.groups[0], d.groups[1], d.groups[2]);
-        const VkMemoryBarrier done{
-            .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-            .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-        };
-        api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &done, 0, nullptr, 0, nullptr);
-        if (!written_images.empty()) {
-            const VkMemoryBarrier written_barrier{
-                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
-            };
-            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &written_barrier, 0,
-                                     nullptr, 0, nullptr);
-            for (const auto& w : written_images) {
-                images.RecordReadback(cmd, *w.entry, w.after);
-            }
-            const VkMemoryBarrier read_barrier{
-                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
-                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
-                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
-            };
-            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
-                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &read_barrier, 0, nullptr,
-                                     0, nullptr);
-        }
+        RecordOutputs(api, cmd, images, binder);
     });
     api.vkDestroyDescriptorPool(handle, pool, nullptr);
     if (!ran || !uploaded) {
         cleanup();
         return ran ? "skip: an image could not be uploaded" : "error: the run failed";
     }
-    for (const auto& w : written) {
+    for (const auto& w : binder.written) {
         auto& output = outputs[w.output];
         output.bytes.assign(w.buffer.data + w.adjust, w.buffer.data + w.adjust + output.size);
     }
-    for (const auto& w : written_images) {
+    for (const auto& w : binder.written_images) {
         auto& output = outputs[w.output];
         output.before.assign(w.before.data, w.before.data + output.size);
         output.bytes.assign(w.after.data, w.after.data + output.size);
+    }
+    cleanup();
+    return "";
+}
+
+
+std::string Executor::RunDraw(const Draw& d, std::vector<Output>& outputs) {
+    outputs.clear();
+    const auto& api = device.api();
+    const VkDevice handle = device.handle();
+    const translate::TranslatedDraw& draw = *d.state;
+    if (!EnsureTable() || !EnsurePageTable()) {
+        return "error: could not make the image table or the page table";
+    }
+    const bool stencil = draw.depth.used && draw.depth.stencil;
+    if (stencil && d.stencil.size() != draw.depth.image.StencilBytes()) {
+        return "skip: stencil plane not known";
+    }
+    for (const auto& input : draw.vertex_inputs) {
+        if (input.per_instance && input.divisor != 1) {
+            return "skip: instance step rate";
+        }
+    }
+    Binder binder;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    std::vector<VkShaderModule> aux_modules;
+    const auto cleanup = [&] {
+        if (pipeline) {
+            api.vkDestroyPipeline(handle, pipeline, nullptr);
+        }
+        if (layout) {
+            api.vkDestroyPipelineLayout(handle, layout, nullptr);
+        }
+        if (set_layout) {
+            api.vkDestroyDescriptorSetLayout(handle, set_layout, nullptr);
+        }
+        if (pool) {
+            api.vkDestroyDescriptorPool(handle, pool, nullptr);
+        }
+        for (VkShaderModule module : aux_modules) {
+            api.vkDestroyShaderModule(handle, module, nullptr);
+        }
+        for (VkImageView view : binder.temporary_views) {
+            api.vkDestroyImageView(handle, view, nullptr);
+        }
+        for (auto& buffer : binder.temporary) {
+            device.Destroy(buffer);
+        }
+        images.Release();
+    };
+    const auto fail = [&](std::string why) {
+        cleanup();
+        return why;
+    };
+
+    // --- the stages' resources: the pixel shader's first, as the layer's GraphicsPipeline -----
+    if (d.fragment.program) {
+        if (auto r = BindStage(binder, d.fragment, VK_SHADER_STAGE_FRAGMENT_BIT, 0, outputs);
+            !r.empty()) {
+            return fail(r);
+        }
+    }
+    if (auto r = BindStage(binder, d.vertex, VK_SHADER_STAGE_VERTEX_BIT, 0, outputs); !r.empty()) {
+        return fail(r);
+    }
+    for (auto& binding : binder.layout) {
+        binding.stageFlags = VK_SHADER_STAGE_ALL_GRAPHICS; // as AllGraphicsStageBits would allow
+    }
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    if (!MakeSet(binder, set_layout, pool, set) ||
+        !MakeLayout(set_layout, VK_SHADER_STAGE_ALL_GRAPHICS, layout)) {
+        return fail("error: could not make set 0");
+    }
+    binder.push.viewport = draw.push_viewport;
+
+    // --- vertex and index data: straight from the mirror's windows ---------------------------
+    std::vector<VkBuffer> vertex_buffers;
+    std::vector<VkDeviceSize> vertex_offsets;
+    for (const auto& input : draw.vertex_inputs) {
+        VkBuffer window = VK_NULL_HANDLE;
+        u64 offset = 0;
+        const u64 size = std::min(input.size, UnboundedWindow);
+        if (input.address && size && !mirror.Locate(input.address, size, window, offset)) {
+            return fail("skip: vertex buffer not in the mirror");
+        }
+        if (!window) {
+            // No data: a small zeroed buffer (reads give 0).
+            vk::HostBuffer zeros;
+            if (!device.CreateHostBuffer(256, zeros)) {
+                return fail("error: no vertex buffer");
+            }
+            std::memset(zeros.data, 0, 256);
+            binder.temporary.push_back(zeros);
+            window = zeros.buffer;
+        }
+        vertex_buffers.push_back(window);
+        vertex_offsets.push_back(offset);
+    }
+    VkBuffer index_window = VK_NULL_HANDLE;
+    u64 index_offset = 0;
+    if (draw.indexed &&
+        !mirror.Locate(draw.index_address, u64{draw.count} * (draw.index32 ? 4 : 2),
+                       index_window, index_offset)) {
+        return fail("skip: index buffer not in the mirror");
+    }
+
+    // --- targets: their contents before the draw (from the layer, or cleared), read back after --
+    std::vector<VkRenderingAttachmentInfo> attachments(draw.colors.size());
+    std::vector<VkFormat> formats(draw.colors.size(), VK_FORMAT_UNDEFINED);
+    std::vector<VkPipelineColorBlendAttachmentState> blends(draw.colors.size());
+    u32 layers = 1;
+    const auto add_target = [&](const translate::ImageBinding& binding,
+                                const std::vector<u8>* linear) -> ImageCache::Entry* {
+        ImageCache::Entry* entry = images.Get(binding);
+        if (!entry) {
+            return nullptr;
+        }
+        binder.uploads.emplace_back(entry, linear && !linear->empty() ? linear : nullptr);
+        vk::HostBuffer before, after;
+        if (!device.CreateHostBuffer(binding.guest_size, before) ||
+            !device.CreateHostBuffer(binding.guest_size, after)) {
+            return nullptr;
+        }
+        std::memset(before.data, 0, binding.guest_size);
+        std::memset(after.data, 0, binding.guest_size);
+        binder.temporary.push_back(before);
+        binder.temporary.push_back(after);
+        outputs.push_back({.address = binding.address, .size = binding.guest_size,
+                           .image = true, .binding = binding});
+        binder.written_images.push_back({outputs.size() - 1, entry, before, after});
+        return entry;
+    };
+    for (size_t i = 0; i < draw.colors.size(); ++i) {
+        const translate::ColorTarget& target = draw.colors[i];
+        attachments[i] = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+        blends[i] = {};
+        if (!target.used) {
+            continue;
+        }
+        ImageCache::Entry* entry =
+            add_target(target.image, i < d.colors.size() ? &d.colors[i] : nullptr);
+        if (!entry) {
+            return fail("skip: color target could not be made");
+        }
+        const VkImageViewCreateInfo view_info{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = entry->image.image,
+            .viewType =
+                target.view_layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+            .format = static_cast<VkFormat>(target.view_format),
+            .components = {static_cast<VkComponentSwizzle>(target.swizzle[0]),
+                           static_cast<VkComponentSwizzle>(target.swizzle[1]),
+                           static_cast<VkComponentSwizzle>(target.swizzle[2]),
+                           static_cast<VkComponentSwizzle>(target.swizzle[3])},
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, target.view_level, 1,
+                                 target.view_layer, target.view_layers},
+        };
+        VkImageView view = VK_NULL_HANDLE;
+        if (api.vkCreateImageView(handle, &view_info, nullptr, &view) != VK_SUCCESS) {
+            return fail("error: could not make a color target view");
+        }
+        binder.temporary_views.push_back(view);
+        layers = target.view_layers;
+        const bool clear = i < d.color_cleared.size() && d.color_cleared[i];
+        attachments[i].imageView = view;
+        attachments[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        attachments[i].loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        attachments[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        std::memcpy(attachments[i].clearValue.color.uint32, target.clear_value.data(), 16);
+        formats[i] = static_cast<VkFormat>(target.view_format);
+        blends[i] = {
+            .blendEnable = target.blend,
+            .srcColorBlendFactor = static_cast<VkBlendFactor>(target.src_color),
+            .dstColorBlendFactor = static_cast<VkBlendFactor>(target.dst_color),
+            .colorBlendOp = static_cast<VkBlendOp>(target.color_op),
+            .srcAlphaBlendFactor = static_cast<VkBlendFactor>(target.src_alpha),
+            .dstAlphaBlendFactor = static_cast<VkBlendFactor>(target.dst_alpha),
+            .alphaBlendOp = static_cast<VkBlendOp>(target.alpha_op),
+            .colorWriteMask = target.write_mask,
+        };
+    }
+    VkRenderingAttachmentInfo depth_attachment{.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
+    VkRenderingAttachmentInfo stencil_attachment = depth_attachment;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    ImageCache::Entry* depth_entry = nullptr;
+    vk::HostBuffer stencil_in, stencil_out;
+    VkBufferImageCopy stencil_copy{};
+    if (draw.depth.used) {
+        const translate::DepthTarget& depth = draw.depth;
+        ImageCache::Entry* entry = add_target(depth.image, &d.depth);
+        if (!entry) {
+            return fail("skip: depth target could not be made");
+        }
+        depth_entry = entry;
+        if (stencil) {
+            // The stencil plane goes in and comes out as a byte per texel of mip 0, every layer
+            // (render::PreparedImage's StencilCopy).
+            const u64 bytes = depth.image.StencilBytes();
+            if (!device.CreateHostBuffer(bytes, stencil_in) ||
+                !device.CreateHostBuffer(bytes, stencil_out)) {
+                return fail("error: no stencil buffers");
+            }
+            binder.temporary.push_back(stencil_in);
+            binder.temporary.push_back(stencil_out);
+            std::memcpy(stencil_in.data, d.stencil.data(), bytes);
+            std::memset(stencil_out.data, 0, bytes);
+            stencil_copy = {
+                .bufferOffset = 0,
+                .bufferRowLength = depth.image.extent[0],
+                .bufferImageHeight = depth.image.extent[1],
+                .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, entry->layers},
+                .imageOffset = {0, 0, 0},
+                .imageExtent = {depth.image.extent[0], depth.image.extent[1], 1},
+            };
+            outputs.push_back({.address = depth.image.address, .size = bytes, .image = true,
+                               .binding = depth.image, .before = d.stencil, .stencil = true});
+        }
+        depth_format = static_cast<VkFormat>(depth.image.vk_format);
+        const VkImageViewCreateInfo view_info{
+            .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+            .image = entry->image.image,
+            .viewType = depth.view_layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D,
+            .format = depth_format,
+            .subresourceRange = {entry->all_aspects, 0, 1, depth.view_layer, depth.view_layers},
+        };
+        VkImageView view = VK_NULL_HANDLE;
+        if (api.vkCreateImageView(handle, &view_info, nullptr, &view) != VK_SUCCESS) {
+            return fail("error: could not make the depth target view");
+        }
+        binder.temporary_views.push_back(view);
+        layers = std::min(layers, depth.view_layers);
+        const bool clear = depth.clear_pass || d.depth_cleared;
+        depth_attachment.imageView = view;
+        depth_attachment.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        depth_attachment.loadOp = clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+        depth_attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        depth_attachment.clearValue.depthStencil = {depth.clear_value, 0};
+        if (stencil) {
+            stencil_attachment = depth_attachment;
+            stencil_attachment.loadOp =
+                depth.stencil_clear ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+            stencil_attachment.clearValue.depthStencil = {0, depth.stencil_clear_value};
+        }
+    }
+
+    // --- the pipeline (the draw's state baked in, as the validation bench does) --------------
+    std::string error;
+    const VkShaderModule vs = Module(*d.vertex.program, d.vertex.permutation, error);
+    const VkShaderModule ps =
+        d.fragment.program ? Module(*d.fragment.program, d.fragment.permutation, error)
+                           : VK_NULL_HANDLE;
+    if (!vs || (d.fragment.program && !ps)) {
+        return fail("error: " + error);
+    }
+    const auto aux = [&](const std::vector<u32>& spirv) {
+        const VkShaderModuleCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = spirv.size() * 4,
+            .pCode = spirv.data(),
+        };
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (api.vkCreateShaderModule(handle, &info, nullptr, &module) == VK_SUCCESS) {
+            aux_modules.push_back(module);
+        }
+        return module;
+    };
+    const VkShaderModule tcs = draw.patch_points ? aux(draw.tcs_spirv) : VK_NULL_HANDLE;
+    const VkShaderModule tes = draw.patch_points ? aux(draw.tes_spirv) : VK_NULL_HANDLE;
+    if (draw.patch_points && (!tcs || !tes)) {
+        return fail("error: could not make the rectangle list's tessellation shaders");
+    }
+    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = 64,
+    };
+    std::vector<VkPipelineShaderStageCreateInfo> stages;
+    const auto add_stage = [&](VkShaderStageFlagBits stage, VkShaderModule module) {
+        stages.push_back({
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = &subgroup,
+            .stage = stage,
+            .module = module,
+            .pName = "main",
+        });
+    };
+    add_stage(VK_SHADER_STAGE_VERTEX_BIT, vs);
+    if (draw.patch_points) {
+        add_stage(VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, tcs);
+        add_stage(VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, tes);
+    }
+    if (ps) {
+        add_stage(VK_SHADER_STAGE_FRAGMENT_BIT, ps);
+    }
+    // One binding per attribute (GraphicsPipeline::GetVertexInputs).
+    std::vector<VkVertexInputBindingDescription> vertex_bindings;
+    std::vector<VkVertexInputAttributeDescription> vertex_attributes;
+    for (u32 i = 0; i < draw.vertex_inputs.size(); ++i) {
+        const auto& input = draw.vertex_inputs[i];
+        vertex_bindings.push_back({i, input.stride,
+                                   input.per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE
+                                                      : VK_VERTEX_INPUT_RATE_VERTEX});
+        vertex_attributes.push_back({i, i, static_cast<VkFormat>(input.vk_format), 0});
+    }
+    const VkPipelineVertexInputStateCreateInfo vertex_input{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = static_cast<u32>(vertex_bindings.size()),
+        .pVertexBindingDescriptions = vertex_bindings.data(),
+        .vertexAttributeDescriptionCount = static_cast<u32>(vertex_attributes.size()),
+        .pVertexAttributeDescriptions = vertex_attributes.data(),
+    };
+    const VkPipelineInputAssemblyStateCreateInfo input_assembly{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = static_cast<VkPrimitiveTopology>(draw.topology),
+        .primitiveRestartEnable = draw.primitive_restart,
+    };
+    const VkPipelineTessellationStateCreateInfo tessellation{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+        .patchControlPoints = draw.patch_points,
+    };
+    // The scissor stays inside the render area.
+    const s32 x0 = std::clamp<s32>(draw.scissor_offset[0], 0, s32(draw.width));
+    const s32 y0 = std::clamp<s32>(draw.scissor_offset[1], 0, s32(draw.height));
+    const s32 x1 = std::clamp<s32>(draw.scissor_offset[0] + s32(draw.scissor_extent[0]), x0,
+                                   s32(draw.width));
+    const s32 y1 = std::clamp<s32>(draw.scissor_offset[1] + s32(draw.scissor_extent[1]), y0,
+                                   s32(draw.height));
+    const VkViewport viewport{draw.viewport[0], draw.viewport[1], draw.viewport[2],
+                              draw.viewport[3], draw.viewport[4], draw.viewport[5]};
+    const VkRect2D scissor{{x0, y0}, {u32(x1 - x0), u32(y1 - y0)}};
+    const VkPipelineViewportDepthClipControlCreateInfoEXT clip_control{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
+        .negativeOneToOne = draw.negative_one_to_one,
+    };
+    const VkPipelineViewportStateCreateInfo viewport_state{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .pNext = &clip_control,
+        .viewportCount = 1,
+        .pViewports = &viewport,
+        .scissorCount = 1,
+        .pScissors = &scissor,
+    };
+    const VkPipelineRasterizationDepthClipStateCreateInfoEXT depth_clip{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_DEPTH_CLIP_STATE_CREATE_INFO_EXT,
+        .depthClipEnable = draw.depth_clip,
+    };
+    const VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoking{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT,
+        .pNext = &depth_clip,
+        .provokingVertexMode = draw.provoking_last ? VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT
+                                                   : VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT,
+    };
+    const VkPipelineRasterizationStateCreateInfo rasterization{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .pNext = &provoking,
+        .depthClampEnable = draw.depth_clamp,
+        .rasterizerDiscardEnable = draw.rasterizer_discard,
+        .polygonMode = static_cast<VkPolygonMode>(draw.polygon_mode),
+        .cullMode = draw.cull_mode,
+        .frontFace = static_cast<VkFrontFace>(draw.front_face),
+        .depthBiasEnable = draw.depth_bias,
+        .depthBiasConstantFactor = draw.bias_constant,
+        .depthBiasClamp = draw.bias_clamp,
+        .depthBiasSlopeFactor = draw.bias_slope,
+        .lineWidth = 1.0f,
+    };
+    const VkPipelineMultisampleStateCreateInfo multisample{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    };
+    const auto stencil_state = [](const translate::StencilFace& face) {
+        return VkStencilOpState{
+            .failOp = static_cast<VkStencilOp>(face.fail_op),
+            .passOp = static_cast<VkStencilOp>(face.pass_op),
+            .depthFailOp = static_cast<VkStencilOp>(face.depth_fail_op),
+            .compareOp = static_cast<VkCompareOp>(face.compare_op),
+            .compareMask = face.compare_mask,
+            .writeMask = face.write_mask,
+            .reference = face.reference,
+        };
+    };
+    const VkPipelineDepthStencilStateCreateInfo depth_stencil{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = draw.depth.test,
+        .depthWriteEnable = draw.depth.write,
+        .depthCompareOp = static_cast<VkCompareOp>(draw.depth.compare_op),
+        .depthBoundsTestEnable = draw.depth.bounds,
+        .stencilTestEnable = stencil,
+        .front = stencil_state(draw.depth.front),
+        .back = stencil_state(draw.depth.back),
+        .minDepthBounds = draw.depth.bounds_min,
+        .maxDepthBounds = draw.depth.bounds_max,
+    };
+    VkPipelineColorBlendStateCreateInfo color_blend{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .logicOpEnable = draw.logic_op_enable,
+        .logicOp = static_cast<VkLogicOp>(draw.logic_op),
+        .attachmentCount = static_cast<u32>(blends.size()),
+        .pAttachments = blends.data(),
+    };
+    std::memcpy(color_blend.blendConstants, draw.blend_constants.data(), 16);
+    const VkPipelineRenderingCreateInfo rendering_info{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = static_cast<u32>(formats.size()),
+        .pColorAttachmentFormats = formats.data(),
+        .depthAttachmentFormat = depth_format,
+        .stencilAttachmentFormat = stencil ? depth_format : VK_FORMAT_UNDEFINED,
+    };
+    // The color write masks as dynamic state, as the GPU layer sets them (it decides how RADV
+    // exports the colors, and so their rounding).
+    const bool dynamic_mask = device.HasDynamicWriteMask() && !formats.empty();
+    const VkDynamicState dynamic_states[] = {VK_DYNAMIC_STATE_COLOR_WRITE_MASK_EXT};
+    const VkPipelineDynamicStateCreateInfo dynamic_info{
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 1,
+        .pDynamicStates = dynamic_states,
+    };
+    const VkGraphicsPipelineCreateInfo pipeline_info{
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &rendering_info,
+        .stageCount = static_cast<u32>(stages.size()),
+        .pStages = stages.data(),
+        .pVertexInputState = &vertex_input,
+        .pInputAssemblyState = &input_assembly,
+        .pTessellationState = draw.patch_points ? &tessellation : nullptr,
+        .pViewportState = &viewport_state,
+        .pRasterizationState = &rasterization,
+        .pMultisampleState = &multisample,
+        .pDepthStencilState = &depth_stencil,
+        .pColorBlendState = &color_blend,
+        .pDynamicState = dynamic_mask ? &dynamic_info : nullptr,
+        .layout = layout,
+    };
+    if (api.vkCreateGraphicsPipelines(handle, VK_NULL_HANDLE, 1, &pipeline_info, nullptr,
+                                      &pipeline) != VK_SUCCESS) {
+        return fail("error: could not create the graphics pipeline");
+    }
+
+    // --- run ---------------------------------------------------------------------------------
+    const VkRenderingInfo rendering{
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = {{0, 0}, {draw.width, draw.height}},
+        .layerCount = layers,
+        .colorAttachmentCount = static_cast<u32>(attachments.size()),
+        .pColorAttachments = attachments.data(),
+        .pDepthAttachment = draw.depth.used ? &depth_attachment : nullptr,
+        .pStencilAttachment = stencil ? &stencil_attachment : nullptr,
+    };
+    bool uploaded = true;
+    const bool ran = device.Run([&](VkCommandBuffer cmd) {
+        uploaded = RecordInputs(api, cmd, images, binder);
+        if (stencil) {
+            api.vkCmdCopyBufferToImage(cmd, stencil_in.buffer, depth_entry->image.image,
+                                       VK_IMAGE_LAYOUT_GENERAL, 1, &stencil_copy);
+            const VkMemoryBarrier copied{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                 VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+            };
+            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT, 0, 1, &copied, 0,
+                                     nullptr, 0, nullptr);
+        }
+        api.vkCmdBeginRendering(cmd, &rendering);
+        api.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (dynamic_mask) {
+            std::vector<VkColorComponentFlags> masks;
+            for (const auto& blend : blends) {
+                masks.push_back(blend.colorWriteMask);
+            }
+            api.vkCmdSetColorWriteMaskEXT(cmd, 0, static_cast<u32>(masks.size()), masks.data());
+        }
+        const VkDescriptorSet sets[2] = {set, table};
+        api.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 2, sets, 0,
+                                    nullptr);
+        api.vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, sizeof(binder.push),
+                               &binder.push);
+        if (!vertex_buffers.empty()) {
+            api.vkCmdBindVertexBuffers(cmd, 0, static_cast<u32>(vertex_buffers.size()),
+                                       vertex_buffers.data(), vertex_offsets.data());
+        }
+        if (draw.indexed) {
+            api.vkCmdBindIndexBuffer(cmd, index_window, index_offset,
+                                     draw.index32 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+            api.vkCmdDrawIndexed(cmd, draw.count, draw.instances, 0, s32(draw.vertex_offset),
+                                 draw.instance_offset);
+        } else {
+            api.vkCmdDraw(cmd, draw.count, draw.instances, draw.vertex_offset,
+                          draw.instance_offset);
+        }
+        api.vkCmdEndRendering(cmd);
+        RecordOutputs(api, cmd, images, binder);
+        if (stencil) {
+            api.vkCmdCopyImageToBuffer(cmd, depth_entry->image.image, VK_IMAGE_LAYOUT_GENERAL,
+                                       stencil_out.buffer, 1, &stencil_copy);
+            const VkMemoryBarrier host{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            };
+            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &host, 0, nullptr, 0,
+                                     nullptr);
+        }
+    });
+    if (!ran || !uploaded) {
+        return fail(ran ? "skip: an image could not be uploaded" : "error: the draw failed");
+    }
+    for (const auto& w : binder.written) {
+        auto& output = outputs[w.output];
+        output.bytes.assign(w.buffer.data + w.adjust, w.buffer.data + w.adjust + output.size);
+    }
+    for (const auto& w : binder.written_images) {
+        auto& output = outputs[w.output];
+        output.before.assign(w.before.data, w.before.data + output.size);
+        output.bytes.assign(w.after.data, w.after.data + output.size);
+    }
+    for (auto& output : outputs) {
+        if (output.stencil) {
+            output.bytes.assign(stencil_out.data, stencil_out.data + output.size);
+        }
     }
     cleanup();
     return "";

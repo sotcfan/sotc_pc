@@ -267,6 +267,7 @@ public:
         Compare(item, draw);
         awaiting_programs = item.programs;
         awaiting_opcode = item.opcode;
+        awaiting_packet = packet;
         if (!draw) {
             awaiting_compute = item.registers;
             // The workgroup counts come with the DISPATCH_DIRECT packet itself (the registers
@@ -314,23 +315,10 @@ public:
         modules_bytes += spirv.size() * 4;
     }
 
-    // N4b: runs the dispatch the layer is about to post on the native device, with its inputs
-    // brought up to date (the layer's GPU writes read back into game memory, then the mirror),
-    // and keeps its outputs for CompareDispatch.
-    void SampleDispatch(u64 hash, u64 permutation, const void* info) {
-        translate::TranslatedProgram program;
-        translate::DescribeLayerProgram(info, program);
-        const auto& cs = awaiting_compute;
-        Executor::Dispatch dispatch;
-        dispatch.program = &program;
-        dispatch.permutation = permutation;
-        dispatch.groups = awaiting_groups;
-        dispatch.lds_bytes = ((cs[0x13] >> 15) & 0x1FF) * 128 * 4; // COMPUTE_PGM_RSRC2.LDS_SIZE
-        if (dispatch.groups[0] * u64{dispatch.groups[1]} * dispatch.groups[2] == 0) {
-            ++dispatch_results["skip: no workgroups"];
-            return;
-        }
-        // Inputs: what the layer's GPU wrote comes back into game memory (and so the mirror).
+    // Inputs of a stage: what the layer's GPU wrote comes back into game memory (and so the
+    // mirror); images it wrote are taken from it (linear).
+    void SyncInputs(Executor::Stage& stage) {
+        const auto& program = *stage.program;
         for (const auto& b : program.buffers) {
             if ((b.kind == translate::BufferKind::Guest) && b.address && b.size) {
                 const u64 size = b.written ? b.size : std::min<u64>(b.size, 64ull << 20);
@@ -341,7 +329,7 @@ public:
                 mirror->NoteUse(b.address, size);
             }
         }
-        dispatch.layer_images.resize(program.image_bindings.size());
+        stage.layer_images.resize(program.image_bindings.size());
         for (size_t j = 0; j < program.image_bindings.size(); ++j) {
             const auto& b = program.image_bindings[j];
             if (!b.address) {
@@ -351,11 +339,132 @@ public:
             std::string why;
             const u32 levels = gpu::ReadLayerImage(b, true, linear.data(), why);
             if (levels >= b.levels) {
-                dispatch.layer_images[j] = std::move(linear);
+                stage.layer_images[j] = std::move(linear);
             } else {
                 mirror->NoteUse(b.address, b.guest_size);
             }
         }
+    }
+
+    // N4c: runs the draw the layer is about to post on the native device: its fixed function
+    // state from the register file (translate::TranslateDraw), the layer's programs, the targets
+    // as the layer holds them right before it; its targets are compared after the layer drew.
+    void SampleDraw(const u64* permutations, const void* const* infos) {
+        translate::DrawState state;
+        state.regs.resize(translate::RegisterCount);
+        gpu::ReadRegisterFile(state.regs.data());
+        gpu::ReadRenderTargetExtents(state.cb_extent.data(), state.db_extent);
+        translate::TranslatedDraw draw;
+        std::string error;
+        if (!translate::TranslateDraw(state, awaiting_packet, draw, error)) {
+            ++draw_results["skip: " + error.substr(0, error.find(" 0x"))];
+            return;
+        }
+        if (!draw.skipped.empty()) {
+            ++draw_results["skip: " + draw.skipped.substr(0, draw.skipped.find(" 0x"))];
+            return;
+        }
+        translate::TranslatedProgram vs, ps;
+        translate::DescribeLayerProgram(infos[Vertex], vs);
+        Executor::Draw job;
+        job.state = &draw;
+        job.vertex = {&vs, permutations[Vertex], {}};
+        if (infos[Fragment]) {
+            translate::DescribeLayerProgram(infos[Fragment], ps);
+            job.fragment = {&ps, permutations[Fragment], {}};
+            SyncInputs(job.fragment);
+        }
+        SyncInputs(job.vertex);
+        for (const auto& input : draw.vertex_inputs) {
+            if (input.address && input.size) {
+                const u64 size = std::min<u64>(input.size, 64ull << 20);
+                gpu::SyncGuestRange(input.address, size);
+                mirror->NoteUse(input.address, size);
+            }
+        }
+        if (draw.indexed) {
+            const u64 size = u64{draw.count} * (draw.index32 ? 4 : 2);
+            gpu::SyncGuestRange(draw.index_address, size);
+            mirror->NoteUse(draw.index_address, size);
+        }
+        // The targets as the layer holds them now, and its pending fast clears.
+        std::string why;
+        job.colors.resize(draw.colors.size());
+        job.color_cleared.resize(draw.colors.size());
+        for (size_t i = 0; i < draw.colors.size(); ++i) {
+            const auto& target = draw.colors[i];
+            if (!target.used) {
+                continue;
+            }
+            std::vector<u8> linear(target.image.guest_size, 0);
+            if (gpu::ReadLayerImage(target.image, false, linear.data(), why) >= 1) {
+                job.colors[i] = std::move(linear);
+            } else {
+                mirror->NoteUse(target.image.address, target.image.guest_size);
+            }
+            job.color_cleared[i] =
+                gpu::IsFastCleared(target.cmask_address, target.view_layer, target.meta_tracked);
+        }
+        if (draw.depth.used) {
+            std::vector<u8> linear(draw.depth.image.guest_size, 0);
+            if (gpu::ReadLayerImage(draw.depth.image, false, linear.data(), why) >= 1) {
+                job.depth = std::move(linear);
+            } else {
+                mirror->NoteUse(draw.depth.image.address, draw.depth.image.guest_size);
+            }
+            job.depth_cleared = gpu::IsFastCleared(draw.depth.htile_address, draw.depth.view_layer,
+                                                   draw.depth.meta_tracked);
+            if (draw.depth.stencil) {
+                job.stencil.assign(draw.depth.image.StencilBytes(), 0);
+                if (!gpu::ReadLayerStencil(draw.depth.image, job.stencil.data(), why)) {
+                    job.stencil.clear();
+                }
+            }
+        }
+        mirror->Flush();
+        std::vector<Executor::Output> outputs;
+        const std::string result = executor->RunDraw(job, outputs);
+        if (!result.empty()) {
+            ++draw_results[result.substr(0, result.find(" 0x"))];
+            return;
+        }
+        pending_dispatch = true;
+        pending_is_draw = true;
+        pending_order_dependent = false;
+        pending_hash = (vs.hash << 32) ^ ps.hash;
+        pending_outputs = std::move(outputs);
+        pending_before.assign(pending_outputs.size(), {});
+        for (size_t k = 0; k < pending_outputs.size(); ++k) {
+            const auto& output = pending_outputs[k];
+            if (!output.image) {
+                auto& before = pending_before[k];
+                before.assign(output.size, 0);
+                if (const u8* game = hle::kernel::BackingAddress(output.address)) {
+                    std::memcpy(before.data(), game,
+                                std::min(output.size, hle::kernel::ClampToMapped(output.address,
+                                                                                 output.size)));
+                }
+            }
+        }
+    }
+
+    // N4b: runs the dispatch the layer is about to post on the native device, with its inputs
+    // brought up to date (the layer's GPU writes read back into game memory, then the mirror),
+    // and keeps its outputs for CompareDispatch.
+    void SampleDispatch(u64 hash, u64 permutation, const void* info) {
+        translate::TranslatedProgram program;
+        translate::DescribeLayerProgram(info, program);
+        const auto& cs = awaiting_compute;
+        Executor::Dispatch dispatch;
+        dispatch.stage.program = &program;
+        dispatch.stage.permutation = permutation;
+        dispatch.groups = awaiting_groups;
+        dispatch.lds_bytes = ((cs[0x13] >> 15) & 0x1FF) * 128 * 4; // COMPUTE_PGM_RSRC2.LDS_SIZE
+        if (dispatch.groups[0] * u64{dispatch.groups[1]} * dispatch.groups[2] == 0) {
+            ++dispatch_results["skip: no workgroups"];
+            return;
+        }
+        SyncInputs(dispatch.stage);
         mirror->Flush();
         std::vector<Executor::Output> outputs;
         const std::string result = executor->Run(dispatch, outputs);
@@ -378,6 +487,7 @@ public:
             }
         }
         pending_dispatch = true;
+        pending_is_draw = false;
         pending_hash = hash;
         pending_outputs = std::move(outputs);
         // What game memory holds before the layer runs it (to count what the run changes).
@@ -399,6 +509,18 @@ public:
         u64 different = 0, changed = 0, image_outputs = 0;
         for (size_t k = 0; k < pending_outputs.size(); ++k) {
             const auto& output = pending_outputs[k];
+            if (output.stencil) {
+                std::vector<u8> layer(output.size, 0);
+                std::string why;
+                if (gpu::ReadLayerStencil(output.binding, layer.data(), why)) {
+                    for (u64 i = 0; i < output.size; ++i) {
+                        different += output.bytes[i] != layer[i];
+                        changed += layer[i] != output.before[i];
+                    }
+                }
+                ++image_outputs;
+                continue;
+            }
             if (output.image) {
                 // The layer's image after its run, against the native one, row by row.
                 std::vector<u8> layer(output.size, 0);
@@ -426,6 +548,18 @@ public:
         if (changed == 0) {
             ++dispatch_results[different ? "different (the layer's run changed nothing)"
                                           : "same, but the layer's run changed nothing"];
+            return;
+        }
+        if (pending_is_draw) {
+            // Draws are deterministic (primitive order): any difference is a difference.
+            ++draw_results[different ? "different" : changed ? "same" : "same, but the layer's draw changed nothing"];
+            if (different) {
+                auto& diff = draw_different_programs[pending_hash];
+                ++diff.first;
+                diff.second = std::max(diff.second, different);
+            } else if (changed) {
+                ++draw_same_programs[pending_hash];
+            }
             return;
         }
         if (image_outputs) {
@@ -491,6 +625,17 @@ public:
             dispatches_since_sample = 0;
             last_sample = Clock::now();
             SampleDispatch(layer[Compute], permutations[Compute], infos[Compute]);
+        }
+        // N4c: and now and then a direct draw of a vertex + pixel shader pipeline.
+        const bool direct_draw = awaiting_opcode == op::DrawIndex2 ||
+                                 awaiting_opcode == op::DrawIndexOffset2 ||
+                                 awaiting_opcode == op::DrawIndexAuto;
+        if (executor && awaiting_draw && direct_draw && layer[Vertex] && !layer[Geometry] &&
+            !layer[Hull] && !layer[Local] && !layer[Export] && ++draws_since_sample >= 997 &&
+            Clock::now() - last_sample > std::chrono::milliseconds(50)) {
+            draws_since_sample = 0;
+            last_sample = Clock::now();
+            SampleDraw(permutations, infos);
         }
         awaiting_pipeline = false;
         // The flattened user data: what the frontend read at submission against what the layer
@@ -1354,6 +1499,26 @@ private:
                 }
             }
         }
+        if (executor) {
+            u64 runs = 0;
+            for (const auto& [what, count] : draw_results) {
+                runs += count;
+            }
+            LOG_INFO("Native", "draws run natively: {} sampled, {} shader pairs the same as the "
+                               "layer, {} different",
+                     runs, draw_same_programs.size(), draw_different_programs.size());
+            for (const auto& [what, count] : draw_results) {
+                LOG_INFO("Native", "draws:   {} {}", count, what);
+            }
+            u32 shown = 0;
+            for (const auto& [hash, diff] : draw_different_programs) {
+                if (shown++ < 8) {
+                    LOG_INFO("Native", "draws:   different: vs {:#010x} ps {:#010x} ({} times, up "
+                                       "to {} bytes)",
+                             hash >> 32, hash & 0xFFFFFFFF, diff.first, diff.second);
+                }
+            }
+        }
         if (images_cache) {
             LOG_INFO("Native", "modules: {} on the native device ({:.1f} MiB of SPIR-V), {} not in "
                                "the layer's shader cache, {} failed",
@@ -1509,6 +1674,13 @@ private:
     std::map<u64, u64> dispatch_same_programs;
     std::map<u64, u64> dispatch_order_programs;
     std::map<u64, u64> dispatch_image_different_programs;
+    // N4c: sampled draws.
+    const u32* awaiting_packet = nullptr;
+    bool pending_is_draw = false;
+    u32 draws_since_sample = 0;
+    std::map<std::string, u64> draw_results;
+    std::map<u64, u64> draw_same_programs;
+    std::map<u64, std::pair<u64, u64>> draw_different_programs;
     bool pending_order_dependent = false;
     std::map<u64, std::pair<u64, u64>> dispatch_different_programs; // count, most bytes differing
     std::unordered_map<u64, VkShaderModule> native_modules;

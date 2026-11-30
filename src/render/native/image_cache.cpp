@@ -95,16 +95,25 @@ ImageCache::Entry* ImageCache::Get(const translate::ImageBinding& b) {
         .arrayLayers = entry->layers,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_OPTIMAL,
-        // Storage too (compute writes images), except where no view could be one: compressed
-        // blocks and depth.
+        // Storage and color attachment too (compute and draws write images), except where no
+        // view could be one: compressed blocks and depth.
         .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                  (depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
-                        : (b.block ? 0u : VK_IMAGE_USAGE_STORAGE_BIT)),
+                        : (b.block ? 0u
+                                   : VK_IMAGE_USAGE_STORAGE_BIT |
+                                         VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)),
         .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
     };
-    if (!device.CreateImage(info, entry->image)) {
+    bool created = device.CreateImage(info, entry->image);
+    if (!created) {
+        // A format no view can store into or render to: sampled only.
+        VkImageCreateInfo plain = info;
+        plain.usage &= ~(VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        created = device.CreateImage(plain, entry->image);
+    }
+    if (!created) {
         static bool logged = false;
         if (!logged) {
             logged = true;
