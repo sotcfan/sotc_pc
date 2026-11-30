@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include "video_core/amdgpu/packet_observer.h"
 #include "common/serdes.h"
 #include "core/emulator_settings.h"
 #include "shader_recompiler/frontend/fetch_shader.h"
@@ -271,6 +272,12 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
     if (new_program) {
         module = CompileSPV(spv, instance.GetDevice());
         it_pgm.value() = std::move(program);
+        if (AmdGpu::g_program_observer) [[unlikely]] { // sotcport: the native renderer
+            const auto& info = it_pgm.value()->info;
+            AmdGpu::g_program_observer(info.pgm_hash,
+                                       reinterpret_cast<const void*>(info.srt_info.walker_func),
+                                       info.srt_info.flattened_bufsize_dw);
+        }
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
         if (it != it_pgm.value()->modules.end()) {

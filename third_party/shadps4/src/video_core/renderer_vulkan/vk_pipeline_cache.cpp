@@ -9,6 +9,7 @@
 // sotcport: cache-neutral end
 
 #include "common/hash.h"
+#include "video_core/amdgpu/packet_observer.h"
 #include "video_core/buffer_cache/buffer_cache.h" // sotcport: BatchSync
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -739,6 +740,11 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         const auto module = CompileModule(program->info, runtime_info, params.code, 0, binding);
         auto spec = Shader::StageSpecialization(program->info, runtime_info, profile, start);
         const auto perm_hash = HashCombine(params.hash, 0);
+        if (AmdGpu::g_program_observer) [[unlikely]] { // sotcport: the native renderer
+            AmdGpu::g_program_observer(
+                params.hash, reinterpret_cast<const void*>(program->info.srt_info.walker_func),
+                program->info.srt_info.flattened_bufsize_dw);
+        }
 
         RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);
         program->AddPermut(module, std::move(spec));

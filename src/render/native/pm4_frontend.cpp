@@ -46,6 +46,7 @@ constexpr u32 SetContextReg = 0x69;
 constexpr u32 SetShReg = 0x76;
 constexpr u32 SetUconfigReg = 0x79;
 constexpr u32 DrawIndexIndirectCountMulti = 0x9D;
+constexpr u32 WaitRegMem = 0x3C;
 } // namespace op
 
 constexpr u32 NumRegs = 0xD000;
@@ -96,6 +97,8 @@ struct Expected {
     u32 opcode;
     std::vector<u32> registers; // DrawRanges + the draw values, or the compute registers
     std::array<u64, 7> programs; // program hash by hardware stage (see Programs)
+    std::array<std::vector<u32>, 7> flats; // flattened user data by stage (see Flatten)
+    bool after_wait = false; // a WAIT_REG_MEM came before it in its submission
 };
 
 // Hardware stages, as Shader::HwStage numbers them.
@@ -105,6 +108,7 @@ constexpr u32 StagesEsGs = 0xB0;
 constexpr u32 StagesLsHs = 0x45;
 // COMPUTE_PGM_LO within a queue's compute registers (from COMPUTE_DISPATCH_INITIATOR).
 constexpr u32 ComputeProgramWord = 0xC;
+constexpr u32 ComputeUserDataWord = 0x40; // COMPUTE_USER_DATA_0
 constexpr u32 ColorControl = ContextBase + 0x202;  // CB_COLOR_CONTROL
 constexpr u32 PrimitiveType = UconfigBase + 0x242; // VGT_PRIMITIVE_TYPE
 
@@ -134,6 +138,7 @@ public:
             ++stats.bad_queue;
             return;
         }
+        waited = false;
         Run(qid, dcb, dcb_dwords, 0);
         ++stats.submits;
         stats.decode_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -185,6 +190,8 @@ public:
         pending.pop_front();
         Compare(item, draw);
         awaiting_programs = item.programs;
+        awaiting_flats = item.flats;
+        awaiting_after_wait = item.after_wait;
         awaiting_draw = draw;
         // CB_COLOR_CONTROL's mode and VGT_PRIMITIVE_TYPE, from the compared registers.
         awaiting_mode = draw ? (item.registers[ColorControl - ContextBase] >> 4) & 7 : 0;
@@ -205,12 +212,61 @@ public:
     }
 
     // The layer chose the pipeline of the draw or dispatch compared last.
-    void OnLayerPipeline(const u64* layer) {
+    void OnLayerPipeline(const u64* layer, const u32* const* layer_flats,
+                         const u32* layer_flat_dwords) {
         std::scoped_lock lock{mutex};
         if (!awaiting_pipeline) {
             return;
         }
         awaiting_pipeline = false;
+        // The flattened user data: what the frontend read at submission against what the layer
+        // read when it got to the draw.
+        for (u32 stage = 0; stage < 7; ++stage) {
+            if (!layer[stage] || layer[stage] != awaiting_programs[stage]) {
+                continue;
+            }
+            const auto& mine = awaiting_flats[stage];
+            if (mine.empty()) {
+                ++stats.flats_unknown; // the program was not registered yet
+                continue;
+            }
+            const u32 count = std::min<u32>(static_cast<u32>(mine.size()), layer_flat_dwords[stage]);
+            if (mine.size() != layer_flat_dwords[stage]) {
+                ++stats.flats_size_different;
+            }
+            u32 first = count;
+            for (u32 i = 0; i < count; ++i) {
+                if (mine[i] != layer_flats[stage][i]) {
+                    first = i;
+                    break;
+                }
+            }
+            if (first == count) {
+                ++stats.flats_same;
+                continue;
+            }
+            ++stats.flats_different;
+            // Read again now, with the same user data: the same as the layer means game memory
+            // changed after the submission; still different, the layer's value is not what
+            // memory holds (GPU-written data the layer patches in on the GPU).
+            if (const auto it = walkers.find(layer[stage]); it != walkers.end()) {
+                std::vector<u32> now(mine.size(), 0);
+                std::memcpy(now.data(), mine.data(), 16 * sizeof(u32));
+                if (it->second.walker) {
+                    it->second.walker(mine.data(), now.data(), read_log.data());
+                }
+                ++(now[first] == layer_flats[stage][first] ? stats.flats_changed_after
+                                                           : stats.flats_not_memory);
+                ++(awaiting_after_wait ? stats.flats_different_after_wait
+                                       : stats.flats_different_no_wait);
+            }
+            auto& diff = stats.flat_differences[layer[stage]];
+            if (diff.count++ == 0) {
+                diff.opcode = first; // the first dword that differed
+                diff.mine = mine[first];
+                diff.layer = layer_flats[stage][first];
+            }
+        }
         bool same = true;
         for (u32 stage = 0; stage < 7; ++stage) {
             if (awaiting_programs[stage] != layer[stage]) {
@@ -321,6 +377,9 @@ private:
             case op::Rewind:
                 ++stats.rewinds; // the layer waits for the packet to become valid
                 break;
+            case op::WaitRegMem:
+                waited = true;
+                break;
             case op::DispatchDirect:
                 Expect(qid, at, opcode, false);
                 if (compute[qid].size() >= 4) {
@@ -358,6 +417,38 @@ private:
                 break;
             }
             at += body_words + 1;
+        }
+    }
+
+public:
+    // A program the layer compiled or loaded (its thread): its SRT walker.
+    void OnLayerProgram(u64 hash, const void* walker, u32 flat_dwords) {
+        std::scoped_lock lock{mutex};
+        walkers[hash] = {reinterpret_cast<Walker>(const_cast<void*>(walker)), flat_dwords};
+    }
+
+private:
+    // The flattened user data of each stage, now (at submission): the 16 user data registers,
+    // then what the program's SRT walker reads from game memory (through the mirror).
+    void Flatten(u32 qid, bool draw, Expected& item) {
+        for (u32 stage = 0; stage < 7; ++stage) {
+            const u64 hash = item.programs[stage];
+            if (!hash) {
+                continue;
+            }
+            const auto it = walkers.find(hash);
+            if (it == walkers.end()) {
+                continue;
+            }
+            const u32* user_data = draw ? regs.data() + indices.programs[stage] + 4
+                                        : compute[qid].data() + ComputeUserDataWord;
+            auto& flat = item.flats[stage];
+            flat.assign(std::max<u32>(it->second.flat_dwords, 16), 0);
+            std::memcpy(flat.data(), user_data, 16 * sizeof(u32));
+            if (it->second.walker) {
+                it->second.walker(user_data, flat.data(), read_log.data());
+            }
+            flat.resize(it->second.flat_dwords);
         }
     }
 
@@ -459,7 +550,8 @@ private:
             ++(draw ? stats.draws : stats.dispatches);
             return;
         }
-        Expected item{packet, opcode, {}, Programs(qid, draw)};
+        Expected item{packet, opcode, {}, Programs(qid, draw), {}, waited};
+        Flatten(qid, draw, item);
         if (draw) {
             item.registers.reserve(0x700);
             for (const auto& range : DrawRanges) {
@@ -544,6 +636,28 @@ private:
                  "{} footer scans, {} not found",
                  stats.programs_same, stats.programs_different, stats.no_pipeline,
                  stats.program_scans, stats.bad_program);
+        LOG_INFO("Native", "frontend: flattened user data {} same, {} different ({} memory changed "
+                           "after the submission, {} the layer's is not memory's), {} not known "
+                           "yet, {} of another size",
+                 stats.flats_same, stats.flats_different, stats.flats_changed_after,
+                 stats.flats_not_memory, stats.flats_unknown, stats.flats_size_different);
+        LOG_INFO("Native", "frontend:   different after a WAIT_REG_MEM in the submission: {}, "
+                           "without: {}; waits {}",
+                 stats.flats_different_after_wait, stats.flats_different_no_wait,
+                 stats.opcodes[op::WaitRegMem]);
+        {
+            std::vector<std::pair<u64, Difference>> flat_top(stats.flat_differences.begin(),
+                                                             stats.flat_differences.end());
+            std::ranges::sort(flat_top, [](const auto& a, const auto& b) {
+                return a.second.count > b.second.count;
+            });
+            for (size_t i = 0; i < flat_top.size() && i < 10; ++i) {
+                const auto& [hash, diff] = flat_top[i];
+                LOG_INFO("Native", "frontend:   program {:#018x}: {} different (first at dword {}: "
+                                   "frontend {:#010x}, layer {:#010x})",
+                         hash, diff.count, diff.opcode, diff.mine, diff.layer);
+            }
+        }
         for (const auto& [key, count] : stats.no_pipeline_kinds) {
             if (key >> 63) {
                 LOG_INFO("Native", "frontend:   no pipeline: {} draws, CB mode {}, primitive {:#x}",
@@ -589,6 +703,10 @@ private:
         u64 programs_same = 0, programs_different = 0, no_pipeline = 0;
         std::array<Difference, 7> program_differences{};
         std::map<u64, u64> no_pipeline_kinds;
+        u64 flats_same = 0, flats_different = 0, flats_unknown = 0, flats_size_different = 0;
+        u64 flats_changed_after = 0, flats_not_memory = 0;
+        u64 flats_different_after_wait = 0, flats_different_no_wait = 0;
+        std::map<u64, Difference> flat_differences; // by program
         std::array<u64, 256> opcodes{};
         std::map<u32, Difference> differences;
         std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
@@ -606,8 +724,19 @@ private:
     std::array<u32, 8> draw_values{};
     std::array<std::deque<Expected>, NumQueues> expected;
     std::unordered_map<u64, u32> footers; // program address -> OrbShdr footer (words)
+    // The layer's SRT walkers (Shader::PFN_SrtWalker), by program hash.
+    using Walker = u64* (*)(const u32* user_data, u32* flat, u64* read_log);
+    struct ProgramWalker {
+        Walker walker;
+        u32 flat_dwords;
+    };
+    std::unordered_map<u64, ProgramWalker> walkers;
+    std::vector<u64> read_log = std::vector<u64>(1 << 16); // the walker's (unused here)
+    std::array<std::vector<u32>, 7> awaiting_flats;
     bool awaiting_pipeline = false;       // OnLayerPipeline compares awaiting_programs
     bool awaiting_draw = false;
+    bool awaiting_after_wait = false;
+    bool waited = false; // the submission being read had a WAIT_REG_MEM so far
     u32 awaiting_mode = 0, awaiting_primitive = 0;
     std::array<u64, 7> awaiting_programs{};
     Stats stats;
@@ -633,8 +762,13 @@ void InstallFrontend() {
         gpu::SetPacketObserver([](const u32* packet, u32, u32 queue) {
             g_frontend->OnLayerPacket(packet, queue);
         });
-        gpu::SetPipelineObserver(
-            [](const std::uint64_t* hashes) { g_frontend->OnLayerPipeline(hashes); });
+        gpu::SetPipelineObserver([](const std::uint64_t* hashes, const std::uint32_t* const* flats,
+                                    const std::uint32_t* flat_dwords) {
+            g_frontend->OnLayerPipeline(hashes, flats, flat_dwords);
+        });
+        gpu::SetProgramObserver([](std::uint64_t hash, const void* walker, std::uint32_t dwords) {
+            g_frontend->OnLayerProgram(hash, walker, dwords);
+        });
     }
 }
 

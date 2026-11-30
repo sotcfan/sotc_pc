@@ -1569,12 +1569,19 @@ void Rasterizer::PostPacket(PacketKind kind, const Pipeline* pipeline, bool is_i
                             u32 index_offset, const IndirectDraw* indirect) {
     if (AmdGpu::g_pipeline_observer) [[unlikely]] { // sotcport: the native renderer (validation)
         std::array<u64, 7> hashes{};
+        std::array<const u32*, 7> flats{};
+        std::array<u32, 7> flat_dwords{};
         for (const Shader::Info* info : pipeline->GetStages()) {
             if (info) {
-                hashes[static_cast<u32>(info->hw_stage)] = info->pgm_hash;
+                const u32 stage = static_cast<u32>(info->hw_stage);
+                hashes[stage] = info->pgm_hash;
+                const auto flat = info->FlatUserData();
+                flats[stage] = flat.data();
+                flat_dwords[stage] = static_cast<u32>(
+                    std::min<size_t>(flat.size(), info->srt_info.flattened_bufsize_dw));
             }
         }
-        AmdGpu::g_pipeline_observer(hashes.data());
+        AmdGpu::g_pipeline_observer(hashes.data(), flats.data(), flat_dwords.data());
     }
     auto& dirty = liverpool->reg_dirty;
     const bool full = !pipe_synced;

@@ -1135,6 +1135,10 @@ void SetPipelineObserver(PipelineObserver observer) {
     AmdGpu::g_pipeline_observer = reinterpret_cast<AmdGpu::PipelineObserver>(observer);
 }
 
+void SetProgramObserver(ProgramObserver observer) {
+    AmdGpu::g_program_observer = reinterpret_cast<AmdGpu::ProgramObserver>(observer);
+}
+
 const std::uint32_t* RegisterFile() {
     return liverpool->regs.reg_array.data();
 }

@@ -72,8 +72,18 @@ std::uint32_t CurrentQueue();
 // Validation of the native renderer: `observer` gets the program hashes (the OrbShdr footer's)
 // of the pipeline the GPU layer chose for the draw or dispatch its packet observer saw last, by
 // hardware stage (fragment, vertex, geometry, export, hull, local, compute; 0 = not used).
-using PipelineObserver = void (*)(const std::uint64_t* program_hashes);
+// Also each stage's flattened user data as the layer computed it (`flats[stage]`, `flat_dwords`
+// dwords: the user data registers, then what the SRT walk read).
+using PipelineObserver = void (*)(const std::uint64_t* program_hashes,
+                                  const std::uint32_t* const* flats,
+                                  const std::uint32_t* flat_dwords);
 void SetPipelineObserver(PipelineObserver observer);
+// `observer` gets each program the GPU layer compiles or loads: its OrbShdr hash, its SRT walker
+// (Shader::PFN_SrtWalker: walker(user_data, flat_out, read_log) fills the flattened user data
+// past the 16 registers; null when the program reads no SRT) and the flattened size in dwords.
+using ProgramObserver = void (*)(std::uint64_t hash, const void* walker,
+                                 std::uint32_t flat_dwords);
+void SetProgramObserver(ProgramObserver observer);
 
 // Diagnostics: a register of the GPU layer's register file (shadPS4's reg_array index: context
 // registers at 0xA000 + offset, SH at 0x2C00, uconfig at 0xC000) as it is right now. Only

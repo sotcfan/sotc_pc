@@ -26,7 +26,16 @@ inline SubmitObserver g_submit_observer = nullptr;
 // whose packet the packet observer saw last (same thread): the program hash (the OrbShdr
 // footer's) of each hardware stage it uses (by Shader::HwStage: Fragment, Vertex, Geometry,
 // Export, Hull, Local, Compute; 0 = not used). Validation of the native renderer.
-using PipelineObserver = void (*)(const u64* program_hashes);
+// Also each stage's flattened user data as the command processor computed it for this draw
+// (Shader::Info::FlatUserData: the user data registers, then what the SRT walk read).
+using PipelineObserver = void (*)(const u64* program_hashes, const u32* const* flats,
+                                  const u32* flat_dwords);
 inline PipelineObserver g_pipeline_observer = nullptr;
+
+// sotcport: called when the command processor gets a program it did not have (its thread): the
+// program's SRT walker (Shader::PFN_SrtWalker, null when it reads no SRT) and the size of its
+// flattened user data in dwords. Validation of the native renderer.
+using ProgramObserver = void (*)(u64 hash, const void* walker, u32 flat_dwords);
+inline ProgramObserver g_program_observer = nullptr;
 
 } // namespace AmdGpu

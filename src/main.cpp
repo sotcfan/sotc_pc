@@ -190,6 +190,9 @@ int main(int argc, char** argv) {
         // The renderer must exist before the game maps memory, and its functions must be
         // registered before the game is linked.
         const auto* param = eboot.GetProcParam();
+        // SOTC_NATIVE (the native renderer's frontend): before the GPU layer starts, which loads
+        // its shader cache and reports the programs to it.
+        render::native::InstallFrontend();
         if (!gpu::Initialize(param ? static_cast<int>(param->sdk_version) : 0)) {
             return 1;
         }
@@ -200,7 +203,6 @@ int main(int argc, char** argv) {
         diag::InstallCopyWatch();    // SOTC_WATCH_COPIES
         diag::InstallPacketStats();  // SOTC_PACKET_STATS
         diag::InstallMemoryTypes();  // SOTC_MEMORY_TYPES
-        render::native::InstallFrontend(); // SOTC_NATIVE=shadow (the native renderer's frontend)
         input::InstallGameHooks();   // split actions (src/input/game_hooks.cpp)
         game::InstallFrameStep();    // the step of time per frame and the physics
         game::InstallRenderResolution(game_args); // the resolution the game renders at
