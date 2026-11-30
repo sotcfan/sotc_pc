@@ -142,6 +142,7 @@ mode, played through the whole game on 2026-10-13). `SOTC_FPS_LIMIT` and `SOTC_U
 | `SOTC_PERF=1` | Every 5 s, GPU layer counters in the log: time per kind of work, draws and dispatches per second, readbacks, write faults, draw pipeline stalls, frame pacing, VRAM in use. |
 | `SOTC_SPIKES=<ms>` | Logs every frame slower than `<ms>` with what its threads waited for (with `SOTC_PERF=1`). |
 | `SOTC_SCREENSHOTS="60,90"` | Saves screenshots at those seconds (F9 saves one at any time) to `~/.local/share/sotcport/gpu/screenshots`. |
+| `SOTC_SCREENSHOT_DIR=<dir>` | Saves the screenshots (timed or F9) in that folder instead, to keep automated runs out of the player's folder. |
 | `SOTC_KEY_SCRIPT="36:Escape,41.5:Space,75:W:20"` | Presses keys by itself: `second:Key[:seconds held]`, comma separated. F9/F10/F11 also trigger their tools. |
 | `SOTC_RENDERDOC=""` | Loads RenderDoc; F10 captures the frame. Needs `SDL_VIDEO_DRIVER=x11` (RenderDoc does not support Wayland). X11 is slower; use it only for captures. |
 | `SOTC_DUMP_SHADERS=1` | Writes each shader's GCN, IR and SPIR-V to `gpu/shader/dumps`. Use with `SOTC_NO_SHADER_CACHE=1`, or shaders already in the cache are not translated again. |

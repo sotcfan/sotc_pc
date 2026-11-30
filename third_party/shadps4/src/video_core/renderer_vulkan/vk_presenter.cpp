@@ -169,7 +169,12 @@ static std::vector<std::filesystem::path> BuildScreenshotPaths(const ScreenshotK
         return paths;
     }
 
-    const auto& screenshots_dir = Common::FS::GetUserPath(Common::FS::PathType::ScreenshotsDir);
+    // sotcport: SOTC_SCREENSHOT_DIR=<dir> saves them there instead (the benchmark's own
+    // screenshots, kept out of the player's folder).
+    const char* dir_env = std::getenv("SOTC_SCREENSHOT_DIR");
+    const std::filesystem::path screenshots_dir =
+        dir_env && *dir_env ? std::filesystem::path{dir_env}
+                            : Common::FS::GetUserPath(Common::FS::PathType::ScreenshotsDir);
     std::filesystem::create_directories(screenshots_dir);
 
     // sotcport: shadPS4's ElfInfo is not filled in here; this is always the same game.
