@@ -43,6 +43,10 @@ public:
     // The CPU wrote [address, address + size): those pages are copied at the next Flush. Any
     // thread (the write tracking's).
     void NoteCpuWrite(u64 address, u64 size);
+    // GPU work uses [address, address + size): pages used for the first time are copied again at
+    // the next Flush (in shadow mode the GPU layer only reports writes to memory it already
+    // tracks; what the game wrote before that was never reported).
+    void NoteUse(u64 address, u64 size);
     // Copies every dirty page from game memory into the mirror. Returns the bytes copied.
     u64 Flush();
     // The device address of game address `address` (0 if it is not mirrored).
@@ -71,6 +75,7 @@ private:
         vk::HostBuffer buffer;
         u64 device_address = 0;
         std::unique_ptr<std::atomic<u64>[]> dirty; // a bit per page
+        std::unique_ptr<std::atomic<u64>[]> used;  // a bit per page: NoteUse saw it
         std::atomic<bool> any_dirty{false};
         u64 DirtyWords() const {
             return ((size >> PageBits) + 63) / 64;

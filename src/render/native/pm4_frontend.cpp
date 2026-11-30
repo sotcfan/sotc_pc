@@ -619,6 +619,9 @@ private:
         }
         const u64 first = range.address >> 16;
         const u64 last = (range.address + range.size - 1) >> 16;
+        if (mirror && last - first <= 4096) {
+            mirror->NoteUse(range.address, range.size);
+        }
         if (last - first > 4096) {
             ++stats.huge_buffers; // > 256 MiB: counted, not walked
             if (range.size > stats.largest_size) {

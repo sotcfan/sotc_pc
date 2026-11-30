@@ -69,6 +69,7 @@ void MemoryMirror::AddBlocks(u64 address, u64 size) {
         }
         block->device_address = device.DeviceAddress(block->buffer);
         block->dirty = std::make_unique<std::atomic<u64>[]>(block->DirtyWords());
+        block->used = std::make_unique<std::atomic<u64>[]>(block->DirtyWords());
         CopyIn(*block, 0, length);
         mirrored_bytes.fetch_add(length, std::memory_order_relaxed);
         blocks.emplace(start, std::move(block));
@@ -123,6 +124,37 @@ void MemoryMirror::NoteCpuWrite(u64 address, u64 size) {
             block->dirty[page / 64].fetch_or(u64{1} << (page % 64), std::memory_order_relaxed);
         }
         block->any_dirty.store(true, std::memory_order_release);
+        at = block_end;
+    }
+}
+
+void MemoryMirror::NoteUse(u64 address, u64 size) {
+    if (size == 0) {
+        return;
+    }
+    std::shared_lock lock{mutex};
+    const u64 end = address + size;
+    for (u64 at = address; at < end;) {
+        Block* block = Find(at);
+        if (!block) {
+            at = (at & ~((u64{1} << PageBits) - 1)) + (u64{1} << PageBits);
+            continue;
+        }
+        const u64 block_end = std::min(end, block->start + block->size);
+        const u64 first = (at - block->start) >> PageBits;
+        const u64 last = (block_end - 1 - block->start) >> PageBits;
+        bool any = false;
+        for (u64 page = first; page <= last; ++page) {
+            const u64 bit = u64{1} << (page % 64);
+            if (!(block->used[page / 64].load(std::memory_order_relaxed) & bit) &&
+                !(block->used[page / 64].fetch_or(bit, std::memory_order_relaxed) & bit)) {
+                block->dirty[page / 64].fetch_or(bit, std::memory_order_relaxed);
+                any = true;
+            }
+        }
+        if (any) {
+            block->any_dirty.store(true, std::memory_order_release);
+        }
         at = block_end;
     }
 }
