@@ -22,6 +22,7 @@
 #include "gpu/gpu.h"
 #include "loader/crash.h"
 #include "hle/kernel/gpu_memory.h"
+#include "render/native/image_cache.h"
 #include "render/native/memory_mirror.h"
 #include "render/shader_translate.h"
 #include "render/vulkan/device.h"
@@ -155,6 +156,7 @@ thread_local sigjmp_buf* t_walk_guard = nullptr;
 bool WalkFaultHandler(void*, void*) {
     if (sigjmp_buf* guard = t_walk_guard) {
         t_walk_guard = nullptr;
+        crash::LeaveFaultHandler();
         siglongjmp(*guard, 1);
     }
     return false;
@@ -650,6 +652,114 @@ private:
         }
     }
 
+    // N3c-2: makes the images seen for the first time since the last report on the native
+    // device, filled from the (flushed) mirror, and compares each with the GPU layer's own copy.
+    // Images that hold GPU writes in the layer are skipped (the mirror has game memory only).
+    // Packet observer context (gpu::ReadLayerImage); waits for both GPUs.
+    void CheckNewImages() {
+        mirror->Flush();
+        vk::Device& device = *vk::Device::Get();
+        std::vector<u8> layer;
+        for (const auto& binding : pending_images) {
+            ImageCache::Entry* entry = images_cache->Get(binding);
+            vk::HostBuffer readback;
+            if (!entry || !device.CreateHostBuffer(binding.guest_size, readback)) {
+                ++images_failed;
+                ++image_failures[entry ? "no readback buffer" : "not created"];
+                continue;
+            }
+            // The image's memory, like a buffer's: copied again until the layer tracks it.
+            mirror->NoteUse(binding.address, binding.guest_size);
+            mirror->Flush();
+            // Made from the mirror, then compared with the layer's copy; when they differ, once
+            // more (flush, upload, read both again): an image the CPU rewrites all the time
+            // (video frames) changes between the two reads.
+            u32 outcome = 0; // 0 same, 1 different, 2 GPU-written, 3 not in the layer, 4 failed
+            u64 rows = 0, rows_different = 0;
+            for (u32 attempt = 0; attempt < 2; ++attempt) {
+                if (attempt) {
+                    mirror->Flush();
+                }
+                std::memset(readback.data, 0, binding.guest_size);
+                bool recorded = false;
+                device.Run([&](VkCommandBuffer cmd) {
+                    recorded = images_cache->RecordUpload(cmd, *entry);
+                    if (recorded) {
+                        images_cache->RecordReadback(cmd, *entry, readback);
+                    }
+                });
+                images_cache->Release();
+                if (!recorded) {
+                    ++image_failures[images_cache->last_failure];
+                    outcome = 4;
+                    break;
+                }
+                layer.assign(binding.guest_size, 0);
+                std::string why;
+                if (gpu::ReadLayerImage(binding, true, layer.data(), why) > 0) {
+                    outcome = 2;
+                    break;
+                }
+                const u32 levels = gpu::ReadLayerImage(binding, false, layer.data(), why);
+                if (levels == 0) {
+                    outcome = 3;
+                    break;
+                }
+                rows = rows_different = 0;
+                binding.ForEachRow(levels, [&](u64 offset, u64 size) {
+                    ++rows;
+                    rows_different +=
+                        std::memcmp(readback.data + offset, layer.data() + offset, size) != 0;
+                });
+                outcome = rows_different ? 1 : 0;
+                if (outcome == 0) {
+                    images_changing += attempt; // same on the second try
+                    break;
+                }
+            }
+            device.Destroy(readback);
+            switch (outcome) {
+            case 0:
+                ++images_same;
+                break;
+            case 1:
+                if (images_different++ == 0) {
+                    images_first_different = binding.address;
+                }
+                {
+                    // Is the mirror (what the native image was made from) game memory? Then the
+                    // native image is right and the layer's copy is behind.
+                    std::vector<u64> pages;
+                    for (u64 page = binding.address & ~u64{0xFFF};
+                         page < binding.address + binding.guest_size; page += 0x1000) {
+                        pages.push_back(page);
+                    }
+                    const auto check = mirror->Verify(pages);
+                    ++(check.different ? images_mirror_stale : images_layer_behind);
+                }
+                if (images_different <= 8) {
+                    LOG_INFO("Native", "images: different twice: {:#x} {}x{}x{} format {} tile {} "
+                                       "levels {} layers {}: {}/{} rows; layer: {}",
+                             binding.address, binding.extent[0], binding.extent[1],
+                             binding.extent[2], binding.vk_format, binding.tile_mode,
+                             binding.levels, binding.layers, rows_different, rows,
+                             gpu::DescribeLayerImages(binding));
+                }
+                break;
+            case 2:
+                ++images_gpu_written;
+                break;
+            case 3:
+                ++images_no_layer;
+                break;
+            default:
+                ++images_failed;
+                break;
+            }
+        }
+        pending_images.clear();
+    }
+
     // N3c statistics: image bindings and the distinct images they are (address, size, format),
     // described once per T# (DescribeImage builds the layout and detiling parameters).
     void NoteImage(const translate::ImageRef& ref) {
@@ -672,6 +782,18 @@ private:
             stats.distinct_storage += image.storage;
             stats.distinct_block += image.block;
             stats.distinct_depth += image.depth_image;
+            // N3c-2: new images are made on the native device and checked at the next report.
+            if (images_cache && pending_images.size() < 64) {
+                pending_images.push_back(image);
+            }
+        }
+        if (mirror) {
+            // The image's memory is used: copied again until the layer tracks it (as buffers).
+            // Once per T# description (NoteUse is per page: too slow for every binding).
+            if (it->second.guest_size && !noted_images.contains(&it->second)) {
+                noted_images.insert(&it->second);
+                mirror->NoteUse(image.address, image.guest_size);
+            }
         }
     }
 
@@ -1006,6 +1128,25 @@ private:
                  (total_image_bytes += stats.distinct_image_bytes) / double(1 << 20), total_tiled += stats.distinct_tiled,
                  total_no_detiler += stats.distinct_no_detiler, total_block += stats.distinct_block,
                  total_storage += stats.distinct_storage, total_depth += stats.distinct_depth);
+        if (mirror && images_cache && !pending_images.empty()) {
+            CheckNewImages();
+        }
+        if (images_cache) {
+            LOG_INFO("Native",
+                     "images: {} on the native device ({:.0f} MiB); checked against the layer: {} "
+                     "same ({} only on the second try), {} different (first {:#x}), {} hold GPU "
+                     "writes (skipped), {} not in the layer, {} not made",
+                     images_cache->Images(), images_cache->Bytes() / double(1 << 20), images_same,
+                     images_changing,
+                     images_different, images_first_different, images_gpu_written,
+                     images_no_layer, images_failed);
+            LOG_INFO("Native", "images:   of the different: mirror = game memory (the layer's copy "
+                               "is behind) {}, mirror stale {}",
+                     images_layer_behind, images_mirror_stale);
+            for (const auto& [why, count] : image_failures) {
+                LOG_INFO("Native", "images:   not made: {} ({})", count, why);
+            }
+        }
         if (mirror) {
             LOG_INFO("Native", "mirror at use: {} pages compared, {} different (first {:#x}), {} "
                                "written by the layer's GPU",
@@ -1074,6 +1215,7 @@ private:
 public:
     bool validate = true; // SOTC_NATIVE=shadow (else decode only: SOTC_NATIVE=frontend)
     MemoryMirror* mirror = nullptr; // N3b (shadow)
+    ImageCache* images_cache = nullptr; // N3c (shadow)
 
 private:
     std::mutex mutex;
@@ -1121,6 +1263,12 @@ private:
     };
     std::unordered_map<ImageKey, translate::ImageBinding, ImageKeyHash> described;
     std::unordered_set<u64> seen_images; // identities of the distinct images (since start)
+    std::vector<translate::ImageBinding> pending_images; // N3c-2: new, to make and check
+    std::unordered_set<const translate::ImageBinding*> noted_images; // NoteUse'd descriptions
+    u64 images_same = 0, images_different = 0, images_gpu_written = 0, images_no_layer = 0,
+        images_failed = 0, images_first_different = 0, images_changing = 0;
+    u64 images_mirror_stale = 0, images_layer_behind = 0; // of the different ones
+    std::map<std::string, u64> image_failures;
     u64 total_image_bytes = 0, total_tiled = 0, total_no_detiler = 0, total_block = 0,
         total_storage = 0, total_depth = 0;
     std::array<std::vector<u32>, 7> awaiting_flats;
@@ -1156,6 +1304,7 @@ void InstallFrontend() {
         if (vk::Device* device = vk::Device::Get()) {
             g_frontend->mirror = MemoryMirror::Create(*device);
             if (g_frontend->mirror) {
+                g_frontend->images_cache = new ImageCache{*device, *g_frontend->mirror};
                 gpu::SetCpuWriteObserver([](std::uint64_t address, std::uint64_t size) {
                     g_frontend->mirror->NoteCpuWrite(address, size);
                 });

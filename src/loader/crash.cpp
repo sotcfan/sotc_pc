@@ -414,6 +414,10 @@ void Install() {
 #endif
 }
 
+void LeaveFaultHandler() {
+    t_handler_depth = 0;
+}
+
 void AddAccessFaultHandler(AccessFaultHandler handler, unsigned priority) {
     g_access_handlers.Add(handler, priority);
 }

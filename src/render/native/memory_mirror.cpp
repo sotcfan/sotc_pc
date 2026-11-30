@@ -204,6 +204,39 @@ u64 MemoryMirror::DeviceAddress(u64 address) const {
     return block ? block->device_address + (address - block->start) : 0;
 }
 
+bool MemoryMirror::Locate(u64 address, u64 size, VkBuffer& buffer, u64& offset) const {
+    std::shared_lock lock{mutex};
+    const Block* block = Find(address);
+    if (!block || address + size > block->start + block->size) {
+        return false;
+    }
+    buffer = block->buffer.buffer;
+    offset = address - block->start;
+    return true;
+}
+
+bool MemoryMirror::Pieces(u64 address, u64 size, std::vector<Piece>& out) const {
+    std::shared_lock lock{mutex};
+    out.clear();
+    bool any = false;
+    for (u64 at = address, end = address + size; at < end;) {
+        const Block* block = Find(at);
+        if (!block) {
+            // A hole (memory the game has not mapped yet: streamed mips): up to the next block.
+            const auto next = blocks.upper_bound(at);
+            const u64 hole_end = next == blocks.end() ? end : std::min(end, next->first);
+            out.push_back({VK_NULL_HANDLE, 0, hole_end - at});
+            at = hole_end;
+            continue;
+        }
+        any = true;
+        const u64 length = std::min(end, block->start + block->size) - at;
+        out.push_back({block->buffer.buffer, at - block->start, length});
+        at += length;
+    }
+    return any;
+}
+
 MemoryMirror::VerifyResult MemoryMirror::Verify(std::span<const u64> pages) {
     VerifyResult result;
     std::shared_lock lock{mutex};

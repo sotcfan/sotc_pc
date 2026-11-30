@@ -20,6 +20,9 @@ void DumpAllThreads();
 using AccessFaultHandler = bool (*)(void* context, void* fault_address);
 using IllegalInstructionHandler = bool (*)(void* context);
 void AddAccessFaultHandler(AccessFaultHandler handler, unsigned priority);
+// For a handler that leaves by siglongjmp instead of returning: the fault is over for this
+// thread (otherwise its next fault is taken for a fault inside a handler).
+void LeaveFaultHandler();
 void AddIllegalInstructionHandler(IllegalInstructionHandler handler, unsigned priority);
 
 // Prints the same report as a crash, starting at the caller of the function that calls it,

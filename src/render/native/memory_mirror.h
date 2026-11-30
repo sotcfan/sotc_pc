@@ -5,6 +5,7 @@
 #include <memory>
 #include <shared_mutex>
 #include <span>
+#include <vector>
 
 #include "common/types.h"
 #include "hle/kernel/gpu_memory.h"
@@ -52,6 +53,15 @@ public:
     u64 Flush();
     // The device address of game address `address` (0 if it is not mirrored).
     u64 DeviceAddress(u64 address) const;
+    // The buffer and offset holding [address, address + size), when one block holds all of it.
+    bool Locate(u64 address, u64 size, VkBuffer& buffer, u64& offset) const;
+    // The pieces of [address, address + size) in the mirror's blocks, in order; holes (nothing
+    // mapped) have a null buffer. False when nothing of it is mirrored.
+    struct Piece {
+        VkBuffer buffer;
+        u64 offset, size;
+    };
+    bool Pieces(u64 address, u64 size, std::vector<Piece>& out) const;
 
     // Validation: compares the given game pages (4 KiB, page-aligned addresses) with the mirror.
     // Pages still dirty (not flushed) and pages the GPU layer's GPU wrote are skipped, counted.
