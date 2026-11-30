@@ -1048,6 +1048,16 @@ struct SignalImpl : public PageManager::Impl {
 
     /// A scan of one range, now, on the calling thread (see BufferCache::ObtainBuffer).
     void SyncWrites(VAddr address, u64 size) {
+        // Only hot granules can hold writes not known yet: in a cold one a write to a watched
+        // page faults and is marked at once.
+        bool any_hot = false;
+        for (VAddr granule = address >> GranuleBits; granule <= (address + size - 1) >> GranuleBits;
+             ++granule) {
+            any_hot |= IsHot(granule * PagesPerGranule);
+        }
+        if (!any_hot) {
+            return;
+        }
         thread_local std::vector<std::pair<VAddr, VAddr>> written;
         thread_local std::vector<page_region> buffer(64);
         const VAddr begin = address & ~(PM_PAGE_SIZE - 1);
