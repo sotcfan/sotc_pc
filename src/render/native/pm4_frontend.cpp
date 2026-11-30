@@ -396,9 +396,7 @@ public:
     // with the native run's.
     void CompareDispatch() {
         pending_dispatch = false;
-        u64 different = 0, changed = 0, native_kept = 0, layer_kept = 0, size_all = 0;
-        u64 first_offset = ~u64{0};
-        u32 first_output = 0;
+        u64 different = 0, changed = 0;
         for (size_t k = 0; k < pending_outputs.size(); ++k) {
             const auto& output = pending_outputs[k];
             gpu::SyncGuestRange(output.address, output.size);
@@ -406,20 +404,9 @@ public:
             const u64 size = game ? std::min(output.size, hle::kernel::ClampToMapped(
                                                               output.address, output.size))
                                   : 0;
-            size_all += size;
             for (u64 i = 0; i < size; ++i) {
-                const bool differs = output.bytes[i] != game[i];
-                different += differs;
+                different += output.bytes[i] != game[i];
                 changed += game[i] != pending_before[k][i];
-                if (differs) {
-                    // Which side left the byte as it was before.
-                    native_kept += output.bytes[i] == pending_before[k][i];
-                    layer_kept += game[i] == pending_before[k][i];
-                    if (first_offset == ~u64{0}) {
-                        first_offset = i;
-                        first_output = static_cast<u32>(k);
-                    }
-                }
             }
         }
         if (changed == 0) {
