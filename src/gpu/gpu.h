@@ -77,10 +77,11 @@ std::uint32_t CurrentQueue();
 // Also each stage's flattened user data as the layer computed it (`flats[stage]`, `flat_dwords`
 // dwords: the user data registers, then what the SRT walk read).
 // `permutations`: each stage's permutation hash (LoadLayerSpirv).
+// `infos`: each stage's Shader::Info (render::translate::DescribeLayerProgram).
 using PipelineObserver = void (*)(const std::uint64_t* program_hashes,
                                   const std::uint32_t* const* flats,
                                   const std::uint32_t* flat_dwords,
-                                  const std::uint64_t* permutations);
+                                  const std::uint64_t* permutations, const void* const* infos);
 void SetPipelineObserver(PipelineObserver observer);
 // `observer` gets each program the GPU layer compiles or loads: its OrbShdr hash, its SRT walker
 // (Shader::PFN_SrtWalker: walker(user_data, flat_out, read_log) fills the flattened user data

@@ -1572,12 +1572,14 @@ void Rasterizer::PostPacket(PacketKind kind, const Pipeline* pipeline, bool is_i
         std::array<const u32*, 7> flats{};
         std::array<u32, 7> flat_dwords{};
         std::array<u64, 7> permutations{};
+        std::array<const void*, 7> infos{};
         const auto stages = pipeline->GetStages();
         for (size_t i = 0; i < stages.size(); ++i) {
             const Shader::Info* info = stages[i];
             if (info) {
                 const u32 stage = static_cast<u32>(info->hw_stage);
                 hashes[stage] = info->pgm_hash;
+                infos[stage] = info;
                 permutations[stage] =
                     pipeline->IsCompute()
                         ? static_cast<const ComputePipeline*>(pipeline)->PermutationHash()
@@ -1591,7 +1593,7 @@ void Rasterizer::PostPacket(PacketKind kind, const Pipeline* pipeline, bool is_i
             }
         }
         AmdGpu::g_pipeline_observer(hashes.data(), flats.data(), flat_dwords.data(),
-                                    permutations.data());
+                                    permutations.data(), infos.data());
     }
     auto& dirty = liverpool->reg_dirty;
     const bool full = !pipe_synced;

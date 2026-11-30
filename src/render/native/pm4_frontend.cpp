@@ -310,7 +310,8 @@ public:
 
     // The layer chose the pipeline of the draw or dispatch compared last.
     void OnLayerPipeline(const u64* layer, const u32* const* layer_flats,
-                         const u32* layer_flat_dwords, const u64* permutations) {
+                         const u32* layer_flat_dwords, const u64* permutations,
+                         const void* const* infos) {
         std::scoped_lock lock{mutex};
         // N4a: each new program permutation: its SPIR-V from the layer's shader cache, made into
         // a module on the native device (the native renderer runs the layer's own shaders).
@@ -1363,8 +1364,8 @@ void InstallFrontend() {
         });
         gpu::SetPipelineObserver([](const std::uint64_t* hashes, const std::uint32_t* const* flats,
                                     const std::uint32_t* flat_dwords,
-                                    const std::uint64_t* permutations) {
-            g_frontend->OnLayerPipeline(hashes, flats, flat_dwords, permutations);
+                                    const std::uint64_t* permutations, const void* const* infos) {
+            g_frontend->OnLayerPipeline(hashes, flats, flat_dwords, permutations, infos);
         });
         gpu::SetProgramObserver([](std::uint64_t hash, const void* walker, std::uint32_t dwords,
                                    const void* info) {

@@ -94,7 +94,9 @@ namespace render::vk {
     X(vkCreateFence)                                                                              \
     X(vkDestroyFence)                                                                             \
     X(vkWaitForFences)                                                                            \
-    X(vkResetFences)
+    X(vkResetFences)                                                                              \
+    X(vkQueueBindSparse)                                                                          \
+    X(vkUnmapMemory)
 
 struct Api {
 #define RENDER_VK_DECLARE(name) PFN_##name name = nullptr;
@@ -136,6 +138,22 @@ public:
     bool CreateMappedVramBuffer(u64 size, HostBuffer& out);
     // Video memory the CPU can map: its heap's size (0 when there is none).
     u64 MappedVramSize() const { return mapped_vram_size_; }
+
+    // Raw video memory the CPU maps (resizable BAR), for sparse binding (the memory mirror):
+    // `data` maps all of it. False when there is none or it ran out.
+    struct MappedMemory {
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        u8* data = nullptr;
+        u64 size = 0;
+    };
+    bool AllocateMappedVram(u64 size, MappedMemory& out);
+    // A sparse buffer (residency, aliased) of `size` bytes with a device address; bound with
+    // BindSparse. False if the device cannot.
+    bool CreateSparseBuffer(u64 size, VkBuffer& out, u64& device_address);
+    // Binds memory into sparse buffers and waits for it (the queue is shared with Run).
+    bool BindSparse(std::span<const VkSparseBufferMemoryBindInfo> binds);
+    // Whether the mapped video memory type can back sparse buffers.
+    bool SparseMappedVram() const { return sparse_mapped_vram_; }
     u64 DeviceAddress(const HostBuffer& buffer);
     void Destroy(HostBuffer& buffer);
     bool CreateImage(const VkImageCreateInfo& info, Image& out);
@@ -166,6 +184,8 @@ private:
     u32 host_memory_type_ = ~0u;
     u32 mapped_vram_type_ = ~0u; // DEVICE_LOCAL + HOST_VISIBLE + HOST_COHERENT
     u64 mapped_vram_size_ = 0;
+    bool sparse_mapped_vram_ = false;
+    VkFence sparse_fence_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     float max_anisotropy_ = 1.0f;
     bool has_min_lod_ = false;

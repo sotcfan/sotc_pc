@@ -54,6 +54,9 @@ struct BufferBinding {
     u64 size = 0;
     bool written = false;
     bool formatted = false; // read or written with buffer_load/store_format (typed)
+    // Read through its address (the GPU layer's BDA profile): no descriptor; {address low,
+    // address high, size, 0} in the flatbuf's tail instead (DescribeLayerProgram).
+    bool bda = false;
     const char* name = "";  // for Unsupported: which special buffer
     std::vector<u32> data;  // for Inline
 };
@@ -75,6 +78,9 @@ struct ImageBinding {
     // Bound as one descriptor per mip (the recompiler's DynamicIndex fallback for storage
     // images with a mip chain): not supported by the native renderer yet.
     bool per_mip_descriptors = false;
+    // Sampled through the global image table (the GPU layer's bindless profile): no descriptor;
+    // its table index in the flatbuf's tail, after the BDA slots (DescribeLayerProgram).
+    bool bindless = false;
 
     // The image (VideoCore::ImageInfo of the T#).
     u32 vk_format = 0;  // VkFormat
@@ -299,6 +305,14 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
 bool TranslateCompute(const ComputeProgram& program, TranslatedProgram& out, std::string& error);
 
 // --- the native renderer's resources (src/render/native) -------------------------------------
+
+// The bindings of a program the GPU layer compiled, for the draw or dispatch it is choosing the
+// pipeline of: its Shader::Info (from gpu::SetPipelineObserver) with the flattened user data the
+// layer just computed. Only from inside the pipeline observer.
+void DescribeLayerProgram(const void* info, TranslatedProgram& out);
+// The size of the global image table the layer's bindless shaders index (Shader::
+// BINDLESS_IMAGE_TABLE_SIZE).
+u32 BindlessTableSize();
 
 // An image a program uses, as its T# says, for flattened user data the caller gives.
 struct ImageRef {

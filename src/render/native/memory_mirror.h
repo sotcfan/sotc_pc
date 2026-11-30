@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <map>
 #include <memory>
@@ -13,11 +14,14 @@
 
 // The native renderer's copy of the game's memory in video memory (N3b, ESCOPO_ATUAL.md).
 //
-// The game maps 4 GiB in all, and its shaders read through raw buffers that span all of it, so
-// every mapping is mirrored whole, at the same offsets, in blocks of video memory the CPU maps
-// (resizable BAR: the CPU writes it at bus speed, no staging copies). Each block is a buffer
-// with a device address, which is how shaders reach game memory (buffer device addresses; the
-// shader translator's page table points into the blocks).
+// Every mapping of the game is mirrored in video memory the CPU maps (resizable BAR: the CPU
+// writes it at bus speed, no staging copies), in chunks of 2 MiB aligned to the game's addresses,
+// suballocated from large slabs. The GPU reaches the mirror through sparse buffers ("windows") of
+// 2 GiB, one starting at every GiB of the game's address space, so that windows overlap by 1 GiB:
+// every chunk is bound into the two windows that cover it, and any range of up to 1 GiB lies
+// whole in the window starting at the GiB below it — with contiguous device addresses, which is
+// what the game's shaders need (raw buffers of any size, read through their address, like the GPU
+// layer's sparse arenas). Holes (nothing mapped) are not bound: reads there give 0.
 //
 // Pages the CPU writes are marked dirty — in shadow mode as the GPU layer's write tracking
 // reports them (gpu::SetCpuWriteObserver), later by the native renderer's own tracking — and
@@ -32,8 +36,8 @@ namespace render::native {
 
 class MemoryMirror final : public hle::kernel::GpuMemoryObserver {
 public:
-    // Created on the native renderer's own device; null when the device or mapped video memory
-    // is missing (logged).
+    // Created on the native renderer's own device; null when the device cannot back sparse
+    // buffers with video memory the CPU maps (logged).
     static MemoryMirror* Create(vk::Device& device);
 
     // GpuMemoryObserver: mappings come and go (the memory manager's threads).
@@ -51,12 +55,15 @@ public:
     void NoteUse(u64 address, u64 size);
     // Copies every dirty page from game memory into the mirror. Returns the bytes copied.
     u64 Flush();
-    // The device address of game address `address` (0 if it is not mirrored).
+
+    // Ranges of up to this size lie whole in one window.
+    static constexpr u64 MaxRange = u64{1} << 30;
+    // The device address of game address `address` (0 if no window covers it); valid for the
+    // MaxRange bytes that follow.
     u64 DeviceAddress(u64 address) const;
-    // The buffer and offset holding [address, address + size), when one block holds all of it.
+    // The window buffer and offset holding [address, address + size) (size <= MaxRange).
     bool Locate(u64 address, u64 size, VkBuffer& buffer, u64& offset) const;
-    // The pieces of [address, address + size) in the mirror's blocks, in order; holes (nothing
-    // mapped) have a null buffer. False when nothing of it is mirrored.
+    // The pieces of [address, address + size): one piece, or false.
     struct Piece {
         VkBuffer buffer;
         u64 offset, size;
@@ -79,34 +86,51 @@ public:
 
 private:
     static constexpr u64 PageBits = 12;
-    static constexpr u64 MaxBlockSize = 256ull << 20;
+    static constexpr u64 ChunkBits = 21;
+    static constexpr u64 ChunkSize = u64{1} << ChunkBits;
+    static constexpr u64 PagesPerChunk = ChunkSize >> PageBits; // 512
+    static constexpr u64 Words = PagesPerChunk / 64;            // 8
+    static constexpr u64 WindowBits = 30;
+    static constexpr u64 WindowSize = u64{2} << WindowBits;
+    static constexpr u64 SlabSize = 256ull << 20;
 
-    struct Block {
-        u64 start = 0, size = 0; // game addresses [start, start + size)
-        vk::HostBuffer buffer;
-        u64 device_address = 0;
-        std::unique_ptr<std::atomic<u64>[]> dirty; // a bit per page
+    struct Chunk {
+        u64 address = 0; // game address of its first byte
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        u64 memory_offset = 0;
+        u8* data = nullptr;
+        std::array<std::atomic<u64>, Words> dirty{}; // a bit per page
         // A bit per page: NoteUse saw it while the GPU layer tracked writes there (copied once
         // more then; from that point on every write is reported). Shadow mode.
-        std::unique_ptr<std::atomic<u64>[]> used;
+        std::array<std::atomic<u64>, Words> used{};
         std::atomic<bool> any_dirty{false};
-        std::unique_ptr<u64[]> recheck; // pages the last flush copied (Flush only)
+        std::array<u64, Words> recheck{}; // pages the last flush copied (Flush only)
         bool any_recheck = false;
-        u64 DirtyWords() const {
-            return ((size >> PageBits) + 63) / 64;
-        }
+    };
+    struct Window {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        u64 device_address = 0;
     };
 
     explicit MemoryMirror(vk::Device& device) : device{device} {}
-    // The block holding `address` (shared lock held by the caller).
-    Block* Find(u64 address) const;
-    void AddBlocks(u64 address, u64 size);
-    static void CopyIn(Block& block, u64 offset, u64 size);
+    // The chunk holding `address`, or null (shared lock held by the caller).
+    Chunk* Find(u64 address) const;
+    // Makes the chunks of [address, address + size) (unique lock held by the caller).
+    void AddChunks(u64 address, u64 size);
+    bool BindChunk(Chunk& chunk, bool bind);
+    Window* EnsureWindow(u64 index);
+    static void CopyIn(Chunk& chunk, u64 offset, u64 size);
 
     vk::Device& device;
     mutable std::shared_mutex mutex;
-    std::map<u64, std::unique_ptr<Block>> blocks; // by start address
+    std::map<u64, std::unique_ptr<Chunk>> chunks; // by chunk index (address >> ChunkBits)
+    std::map<u64, Window> windows;                 // by window index (address >> WindowBits)
+    std::vector<vk::Device::MappedMemory> slabs;
+    u64 slab_used = SlabSize; // bytes handed out of the last slab
+    std::vector<std::pair<VkDeviceMemory, u64>> free_chunks; // {slab memory, offset}
+    std::map<VkDeviceMemory, u8*> slab_data;
     std::atomic<u64> mirrored_bytes{0};
+    bool failed = false;
 };
 
 } // namespace render::native

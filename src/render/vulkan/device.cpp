@@ -418,9 +418,89 @@ void Device::Destroy(HostBuffer& buffer) {
     buffer = {};
 }
 
+namespace {
+// The device's one queue is used by Run and BindSparse from several threads.
+std::mutex g_queue_mutex;
+} // namespace
+
+bool Device::AllocateMappedVram(u64 size, MappedMemory& out) {
+    out = {};
+    if (mapped_vram_type_ == ~0u) {
+        return false;
+    }
+    const VkMemoryAllocateFlagsInfo flags{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+    };
+    const VkMemoryAllocateInfo allocate{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &flags,
+        .allocationSize = size,
+        .memoryTypeIndex = mapped_vram_type_,
+    };
+    void* data = nullptr;
+    if (api_.vkAllocateMemory(device_, &allocate, nullptr, &out.memory) != VK_SUCCESS) {
+        return false;
+    }
+    if (api_.vkMapMemory(device_, out.memory, 0, VK_WHOLE_SIZE, 0, &data) != VK_SUCCESS) {
+        api_.vkFreeMemory(device_, out.memory, nullptr);
+        out.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    out.data = static_cast<u8*>(data);
+    out.size = size;
+    return true;
+}
+
+bool Device::CreateSparseBuffer(u64 size, VkBuffer& out, u64& device_address) {
+    const VkBufferCreateInfo info{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT |
+                 VK_BUFFER_CREATE_SPARSE_ALIASED_BIT,
+        .size = size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+    if (api_.vkCreateBuffer(device_, &info, nullptr, &out) != VK_SUCCESS) {
+        return false;
+    }
+    VkMemoryRequirements requirements{};
+    api_.vkGetBufferMemoryRequirements(device_, out, &requirements);
+    sparse_mapped_vram_ = mapped_vram_type_ != ~0u &&
+                          (requirements.memoryTypeBits & (1u << mapped_vram_type_)) != 0;
+    const VkBufferDeviceAddressInfo address{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = out,
+    };
+    device_address = api_.vkGetBufferDeviceAddress(device_, &address);
+    return true;
+}
+
+bool Device::BindSparse(std::span<const VkSparseBufferMemoryBindInfo> binds) {
+    std::scoped_lock lock{g_queue_mutex};
+    if (!sparse_fence_) {
+        const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        api_.vkCreateFence(device_, &fence_info, nullptr, &sparse_fence_);
+    }
+    const VkBindSparseInfo info{
+        .sType = VK_STRUCTURE_TYPE_BIND_SPARSE_INFO,
+        .bufferBindCount = static_cast<u32>(binds.size()),
+        .pBufferBinds = binds.data(),
+    };
+    api_.vkResetFences(device_, 1, &sparse_fence_);
+    if (const VkResult result = api_.vkQueueBindSparse(queue_, 1, &info, sparse_fence_);
+        result != VK_SUCCESS) {
+        LOG_ERROR("NativeVk", "vkQueueBindSparse: {}", ResultName(result));
+        return false;
+    }
+    return api_.vkWaitForFences(device_, 1, &sparse_fence_, VK_TRUE, ~0ull) == VK_SUCCESS;
+}
+
 bool Device::Run(const std::function<void(VkCommandBuffer)>& record) {
-    static std::mutex mutex;
-    std::scoped_lock lock{mutex};
+    std::scoped_lock lock{g_queue_mutex};
     api_.vkResetCommandPool(device_, command_pool_, 0);
     const VkCommandBufferBeginInfo begin{
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,

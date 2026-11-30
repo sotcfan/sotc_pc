@@ -4,6 +4,7 @@
 #include <bit>
 #include <cstring>
 #include <mutex>
+#include <tuple>
 
 #include "common/log.h"
 #include "gpu/gpu.h"
@@ -16,90 +17,170 @@ MemoryMirror* MemoryMirror::Create(vk::Device& device) {
         return nullptr;
     }
     auto* mirror = new MemoryMirror{device};
-    // What the game mapped before the mirror existed (the executable, mostly); later mappings
-    // arrive through OnMapped.
-    for (const auto& [start, end] : hle::kernel::MappedRanges()) {
-        mirror->AddBlocks(start, end - start);
+    {
+        std::unique_lock lock{mirror->mutex};
+        // What the game mapped before the mirror existed; later mappings come through OnMapped.
+        for (const auto& [start, end] : hle::kernel::MappedRanges()) {
+            mirror->AddChunks(start, end - start);
+        }
+    }
+    if (mirror->failed) {
+        LOG_ERROR("Native", "memory mirror: sparse buffers backed by mapped video memory are not "
+                            "available");
+        delete mirror;
+        return nullptr;
     }
     hle::kernel::SetNativeMemoryObserver(mirror);
-    LOG_INFO("Native", "memory mirror: {:.2f} GiB of game memory in video memory",
-             mirror->Size() / double(1ull << 30));
+    LOG_INFO("Native", "memory mirror: {:.2f} GiB of game memory in video memory, {} windows",
+             mirror->Size() / double(1ull << 30), mirror->windows.size());
     return mirror;
 }
 
 void MemoryMirror::OnMapped(u64 address, u64 size) {
-    AddBlocks(address, size);
+    std::unique_lock lock{mutex};
+    AddChunks(address, size);
 }
 
 void MemoryMirror::OnUnmapped(u64 address, u64 size) {
     std::unique_lock lock{mutex};
-    const u64 end = address + size;
-    for (auto it = blocks.lower_bound(address); it != blocks.end() && it->first < end;) {
-        Block& block = *it->second;
-        if (block.start + block.size > end) {
-            // A partial unmap: the rest of the block stays (its pages are simply never used).
-            ++it;
-            continue;
-        }
-        mirrored_bytes.fetch_sub(block.size, std::memory_order_relaxed);
-        device.Destroy(block.buffer); // the shadow mirror runs no GPU work yet
-        it = blocks.erase(it);
+    // Chunks wholly inside the range go; a chunk only partly unmapped stays (its other pages
+    // may still be mapped).
+    const u64 first = (address + ChunkSize - 1) >> ChunkBits;
+    const u64 end = (address + size) >> ChunkBits;
+    for (auto it = chunks.lower_bound(first); it != chunks.end() && it->first < end;) {
+        Chunk& chunk = *it->second;
+        BindChunk(chunk, false);
+        free_chunks.emplace_back(chunk.memory, chunk.memory_offset);
+        mirrored_bytes.fetch_sub(ChunkSize, std::memory_order_relaxed);
+        it = chunks.erase(it);
     }
 }
 
-void MemoryMirror::AddBlocks(u64 address, u64 size) {
-    std::unique_lock lock{mutex};
-    for (u64 offset = 0; offset < size;) {
-        const u64 start = address + offset;
-        // A mapping over one that was never unmapped (remapped): keep the existing block.
-        if (Find(start)) {
-            offset += u64{1} << PageBits;
-            continue;
-        }
-        u64 length = std::min(MaxBlockSize, size - offset);
-        if (const auto next = blocks.lower_bound(start); next != blocks.end()) {
-            length = std::min(length, next->first - start);
-        }
-        auto block = std::make_unique<Block>();
-        block->start = start;
-        block->size = length;
-        if (!device.CreateMappedVramBuffer(length, block->buffer)) {
-            LOG_ERROR("Native", "memory mirror: no video memory for {:#x}+{:#x}", start, length);
-            return;
-        }
-        block->device_address = device.DeviceAddress(block->buffer);
-        block->dirty = std::make_unique<std::atomic<u64>[]>(block->DirtyWords());
-        block->used = std::make_unique<std::atomic<u64>[]>(block->DirtyWords());
-        block->recheck = std::make_unique<u64[]>(block->DirtyWords());
-        CopyIn(*block, 0, length);
-        mirrored_bytes.fetch_add(length, std::memory_order_relaxed);
-        blocks.emplace(start, std::move(block));
-        offset += length;
+MemoryMirror::Window* MemoryMirror::EnsureWindow(u64 index) {
+    if (const auto it = windows.find(index); it != windows.end()) {
+        return &it->second;
     }
-}
-
-MemoryMirror::Block* MemoryMirror::Find(u64 address) const {
-    auto it = blocks.upper_bound(address);
-    if (it == blocks.begin()) {
+    Window window;
+    if (!device.CreateSparseBuffer(WindowSize, window.buffer, window.device_address) ||
+        !device.SparseMappedVram()) {
+        failed = true;
         return nullptr;
     }
-    --it;
-    Block* block = it->second.get();
-    return address < block->start + block->size ? block : nullptr;
+    Window& added = windows.emplace(index, window).first->second;
+    // Chunks made before this window existed are bound into it too.
+    const u64 first = (index << WindowBits) >> ChunkBits;
+    const u64 last = ((index << WindowBits) + WindowSize) >> ChunkBits;
+    std::vector<VkSparseMemoryBind> binds;
+    for (auto it = chunks.lower_bound(first); it != chunks.end() && it->first < last; ++it) {
+        binds.push_back({
+            .resourceOffset = it->second->address - (index << WindowBits),
+            .size = ChunkSize,
+            .memory = it->second->memory,
+            .memoryOffset = it->second->memory_offset,
+        });
+    }
+    if (!binds.empty()) {
+        const VkSparseBufferMemoryBindInfo info{
+            .buffer = added.buffer,
+            .bindCount = static_cast<u32>(binds.size()),
+            .pBinds = binds.data(),
+        };
+        device.BindSparse({&info, 1});
+    }
+    return &added;
 }
 
-void MemoryMirror::CopyIn(Block& block, u64 offset, u64 size) {
-    // Through the backing mapping, which write tracking never protects; mapped memory may have
-    // holes in its backing (nothing behind a page yet): those are left as they are.
+bool MemoryMirror::BindChunk(Chunk& chunk, bool bind) {
+    // The two windows that cover the chunk: the one starting at its GiB and the one before.
+    const u64 index = chunk.address >> WindowBits;
+    std::array<VkSparseBufferMemoryBindInfo, 2> infos{};
+    std::array<VkSparseMemoryBind, 2> binds{};
+    u32 count = 0;
+    for (const u64 w : {index, index - 1}) {
+        if (w > index) { // index 0 has no window before it
+            continue;
+        }
+        Window* window = EnsureWindow(w);
+        if (!window) {
+            return false;
+        }
+        binds[count] = {
+            .resourceOffset = chunk.address - (w << WindowBits),
+            .size = ChunkSize,
+            .memory = bind ? chunk.memory : VK_NULL_HANDLE,
+            .memoryOffset = bind ? chunk.memory_offset : 0,
+        };
+        infos[count] = {.buffer = window->buffer, .bindCount = 1, .pBinds = &binds[count]};
+        ++count;
+    }
+    return device.BindSparse({infos.data(), count});
+}
+
+void MemoryMirror::AddChunks(u64 address, u64 size) {
+    if (size == 0 || failed) {
+        return;
+    }
+    const u64 first = address >> ChunkBits;
+    const u64 last = (address + size - 1) >> ChunkBits;
+    for (u64 index = first; index <= last; ++index) {
+        Chunk* chunk = nullptr;
+        if (const auto it = chunks.find(index); it != chunks.end()) {
+            chunk = it->second.get();
+        } else {
+            auto made = std::make_unique<Chunk>();
+            made->address = index << ChunkBits;
+            if (!free_chunks.empty()) {
+                std::tie(made->memory, made->memory_offset) = free_chunks.back();
+                free_chunks.pop_back();
+            } else {
+                if (slab_used == SlabSize) {
+                    vk::Device::MappedMemory slab;
+                    if (!device.AllocateMappedVram(SlabSize, slab)) {
+                        LOG_ERROR("Native", "memory mirror: out of mapped video memory");
+                        failed = true;
+                        return;
+                    }
+                    slabs.push_back(slab);
+                    slab_data[slab.memory] = slab.data;
+                    slab_used = 0;
+                }
+                made->memory = slabs.back().memory;
+                made->memory_offset = slab_used;
+                slab_used += ChunkSize;
+            }
+            made->data = slab_data[made->memory] + made->memory_offset;
+            std::memset(made->data, 0, ChunkSize); // holes read as 0
+            if (!BindChunk(*made, true)) {
+                failed = true;
+                return;
+            }
+            chunk = chunks.emplace(index, std::move(made)).first->second.get();
+            mirrored_bytes.fetch_add(ChunkSize, std::memory_order_relaxed);
+        }
+        // The newly mapped part of the chunk, from game memory.
+        const u64 from = std::max(address, chunk->address);
+        const u64 to = std::min(address + size, chunk->address + ChunkSize);
+        CopyIn(*chunk, from - chunk->address, to - from);
+    }
+}
+
+MemoryMirror::Chunk* MemoryMirror::Find(u64 address) const {
+    const auto it = chunks.find(address >> ChunkBits);
+    return it == chunks.end() ? nullptr : it->second.get();
+}
+
+void MemoryMirror::CopyIn(Chunk& chunk, u64 offset, u64 size) {
+    // Through the backing mapping, which write tracking never protects; pages with nothing behind
+    // them are left as they are.
+    constexpr u64 PageSize = u64{1} << PageBits;
     while (size > 0) {
-        const u64 address = block.start + offset;
+        const u64 address = chunk.address + offset;
         const u8* source = hle::kernel::BackingAddress(address);
         const u64 run = source ? hle::kernel::ClampToMapped(address, size) : 0;
-        constexpr u64 PageSize = u64{1} << PageBits;
         const u64 step =
             run ? std::min(run, size) : std::min(size, PageSize - (address & (PageSize - 1)));
         if (source) {
-            std::memcpy(block.buffer.data + offset, source, step);
+            std::memcpy(chunk.data + offset, source, step);
         }
         offset += step;
         size -= step;
@@ -113,19 +194,17 @@ void MemoryMirror::NoteCpuWrite(u64 address, u64 size) {
     std::shared_lock lock{mutex};
     const u64 end = address + size;
     for (u64 at = address; at < end;) {
-        Block* block = Find(at);
-        if (!block) {
-            at = (at & ~((u64{1} << PageBits) - 1)) + (u64{1} << PageBits);
-            continue;
+        const u64 chunk_end = ((at >> ChunkBits) + 1) << ChunkBits;
+        if (Chunk* chunk = Find(at)) {
+            const u64 stop = std::min(end, chunk_end);
+            const u64 first = (at - chunk->address) >> PageBits;
+            const u64 last = (stop - 1 - chunk->address) >> PageBits;
+            for (u64 page = first; page <= last; ++page) {
+                chunk->dirty[page / 64].fetch_or(u64{1} << (page % 64), std::memory_order_relaxed);
+            }
+            chunk->any_dirty.store(true, std::memory_order_release);
         }
-        const u64 block_end = std::min(end, block->start + block->size);
-        const u64 first = (at - block->start) >> PageBits;
-        const u64 last = (block_end - 1 - block->start) >> PageBits;
-        for (u64 page = first; page <= last; ++page) {
-            block->dirty[page / 64].fetch_or(u64{1} << (page % 64), std::memory_order_relaxed);
-        }
-        block->any_dirty.store(true, std::memory_order_release);
-        at = block_end;
+        at = chunk_end;
     }
 }
 
@@ -136,61 +215,54 @@ void MemoryMirror::NoteUse(u64 address, u64 size) {
     std::shared_lock lock{mutex};
     const u64 end = address + size;
     for (u64 at = address; at < end;) {
-        Block* block = Find(at);
-        if (!block) {
-            at = (at & ~((u64{1} << PageBits) - 1)) + (u64{1} << PageBits);
-            continue;
-        }
-        const u64 block_end = std::min(end, block->start + block->size);
-        const u64 first = (at - block->start) >> PageBits;
-        const u64 last = (block_end - 1 - block->start) >> PageBits;
-        bool any = false;
-        for (u64 page = first; page <= last; ++page) {
-            const u64 bit = u64{1} << (page % 64);
-            if (block->used[page / 64].load(std::memory_order_relaxed) & bit) {
-                continue;
+        const u64 chunk_end = ((at >> ChunkBits) + 1) << ChunkBits;
+        if (Chunk* chunk = Find(at)) {
+            const u64 stop = std::min(end, chunk_end);
+            const u64 first = (at - chunk->address) >> PageBits;
+            const u64 last = (stop - 1 - chunk->address) >> PageBits;
+            bool any = false;
+            for (u64 page = first; page <= last; ++page) {
+                const u64 bit = u64{1} << (page % 64);
+                if (chunk->used[page / 64].load(std::memory_order_relaxed) & bit) {
+                    continue;
+                }
+                if (gpu::LayerTracksWrites(chunk->address + (page << PageBits))) {
+                    chunk->used[page / 64].fetch_or(bit, std::memory_order_relaxed);
+                }
+                chunk->dirty[page / 64].fetch_or(bit, std::memory_order_relaxed);
+                any = true;
             }
-            if (gpu::LayerTracksWrites(block->start + (page << PageBits))) {
-                block->used[page / 64].fetch_or(bit, std::memory_order_relaxed);
+            if (any) {
+                chunk->any_dirty.store(true, std::memory_order_release);
             }
-            block->dirty[page / 64].fetch_or(bit, std::memory_order_relaxed);
-            any = true;
         }
-        if (any) {
-            block->any_dirty.store(true, std::memory_order_release);
-        }
-        at = block_end;
+        at = chunk_end;
     }
 }
 
 u64 MemoryMirror::Flush() {
     std::shared_lock lock{mutex};
     u64 copied = 0;
-    for (auto& [start, owned] : blocks) {
-        Block& block = *owned;
-        const bool dirty = block.any_dirty.exchange(false, std::memory_order_acq_rel);
-        const bool recheck = block.any_recheck;
-        if (!dirty && !recheck) {
+    for (auto& [index, owned] : chunks) {
+        Chunk& chunk = *owned;
+        const bool dirty = chunk.any_dirty.exchange(false, std::memory_order_acq_rel);
+        if (!dirty && !chunk.any_recheck) {
             continue;
         }
-        block.any_recheck = dirty;
-        const u64 words = block.DirtyWords();
-        for (u64 word = 0; word < words; ++word) {
+        chunk.any_recheck = dirty;
+        for (u64 word = 0; word < Words; ++word) {
             // Pages copied at the last flush are copied once more (shadow mode): the GPU layer
             // reports a write when it faults, before the write lands, and writes that follow
             // until it protects the page again are not reported.
-            const u64 fresh = block.dirty[word].exchange(0, std::memory_order_acq_rel);
-            u64 bits = fresh | block.recheck[word];
-            block.recheck[word] = fresh;
+            const u64 fresh = chunk.dirty[word].exchange(0, std::memory_order_acq_rel);
+            u64 bits = fresh | chunk.recheck[word];
+            chunk.recheck[word] = fresh;
             while (bits) {
-                // A run of dirty pages in this word.
                 const u32 first = static_cast<u32>(std::countr_zero(bits));
                 const u32 count = static_cast<u32>(std::countr_one(bits >> first));
                 const u64 offset = (word * 64 + first) << PageBits;
-                const u64 length =
-                    std::min<u64>(u64{count} << PageBits, block.size - std::min(offset, block.size));
-                CopyIn(block, offset, length);
-                copied += length;
+                CopyIn(chunk, offset, u64{count} << PageBits);
+                copied += u64{count} << PageBits;
                 bits &= count == 64 ? 0 : ~(((u64{1} << count) - 1) << first);
             }
         }
@@ -200,73 +272,65 @@ u64 MemoryMirror::Flush() {
 
 u64 MemoryMirror::DeviceAddress(u64 address) const {
     std::shared_lock lock{mutex};
-    const Block* block = Find(address);
-    return block ? block->device_address + (address - block->start) : 0;
+    const auto it = windows.find(address >> WindowBits);
+    return it == windows.end()
+               ? 0
+               : it->second.device_address + (address - (it->first << WindowBits));
 }
 
 bool MemoryMirror::Locate(u64 address, u64 size, VkBuffer& buffer, u64& offset) const {
-    std::shared_lock lock{mutex};
-    const Block* block = Find(address);
-    if (!block || address + size > block->start + block->size) {
+    if (size > MaxRange) {
         return false;
     }
-    buffer = block->buffer.buffer;
-    offset = address - block->start;
+    std::shared_lock lock{mutex};
+    const auto it = windows.find(address >> WindowBits);
+    if (it == windows.end()) {
+        return false;
+    }
+    buffer = it->second.buffer;
+    offset = address - (it->first << WindowBits);
     return true;
 }
 
 bool MemoryMirror::Pieces(u64 address, u64 size, std::vector<Piece>& out) const {
-    std::shared_lock lock{mutex};
     out.clear();
-    bool any = false;
-    for (u64 at = address, end = address + size; at < end;) {
-        const Block* block = Find(at);
-        if (!block) {
-            // A hole (memory the game has not mapped yet: streamed mips): up to the next block.
-            const auto next = blocks.upper_bound(at);
-            const u64 hole_end = next == blocks.end() ? end : std::min(end, next->first);
-            out.push_back({VK_NULL_HANDLE, 0, hole_end - at});
-            at = hole_end;
-            continue;
-        }
-        any = true;
-        const u64 length = std::min(end, block->start + block->size) - at;
-        out.push_back({block->buffer.buffer, at - block->start, length});
-        at += length;
+    VkBuffer buffer;
+    u64 offset;
+    if (!Locate(address, size, buffer, offset)) {
+        return false;
     }
-    return any;
+    out.push_back({buffer, offset, size});
+    return true;
 }
 
 MemoryMirror::VerifyResult MemoryMirror::Verify(std::span<const u64> pages) {
     VerifyResult result;
     std::shared_lock lock{mutex};
+    constexpr u64 PageSize = u64{1} << PageBits;
     for (const u64 page : pages) {
-        Block* block = Find(page);
+        Chunk* chunk = Find(page);
         const u8* game = hle::kernel::BackingAddress(page);
-        if (!block || !game || page + (u64{1} << PageBits) > block->start + block->size) {
+        if (!chunk || !game) {
             ++result.unmirrored;
             continue;
         }
-        const u64 index = (page - block->start) >> PageBits;
-        if (block->dirty[index / 64].load(std::memory_order_relaxed) & (u64{1} << (index % 64))) {
+        const u64 index = (page - chunk->address) >> PageBits;
+        if (chunk->dirty[index / 64].load(std::memory_order_relaxed) & (u64{1} << (index % 64))) {
             ++result.dirty;
             continue;
         }
-        if (gpu::LayerGpuModified(page, u64{1} << PageBits)) {
+        if (gpu::LayerGpuModified(page, PageSize)) {
             ++result.layer_gpu; // the layer's GPU wrote it: game memory may not have it yet
             continue;
         }
         ++result.checked;
-        // Reading mapped video memory is slow (uncached): a few pages per check only.
-        if (std::memcmp(block->buffer.data + (page - block->start), game, u64{1} << PageBits) != 0) {
+        if (std::memcmp(chunk->data + (page - chunk->address), game, PageSize) != 0) {
             // Unprotected in the layer (written since its last upload): later writes there were
             // not reported, so the difference is expected in shadow mode.
-            if (gpu::LayerCpuModified(page, u64{1} << PageBits)) {
+            if (gpu::LayerCpuModified(page, PageSize)) {
                 ++result.different_unprotected;
-            } else {
-                if (result.different++ == 0) {
-                    result.first_different = page;
-                }
+            } else if (result.different++ == 0) {
+                result.first_different = page;
             }
         }
     }

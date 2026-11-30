@@ -296,6 +296,7 @@ static void FillBindings(const Shader::Info& info, TranslatedProgram& out) {
         image.atomic = desc.is_atomic;
         image.depth_image = desc.is_depth;
         image.per_mip_descriptors = desc.NumBindings(info) != 1;
+        image.bindless = desc.is_bindless;
         FillImage(image, sharp, desc);
     }
     out.sampler_bindings.clear();
@@ -307,6 +308,7 @@ static void FillBindings(const Shader::Info& info, TranslatedProgram& out) {
         BufferBinding& binding = out.buffers.emplace_back();
         binding.written = desc.is_written;
         binding.formatted = desc.is_formatted;
+        binding.bda = desc.is_bda;
         switch (desc.buffer_type) {
         case Shader::BufferType::Guest: {
             const AmdGpu::Buffer sharp = desc.GetSharp(info);
@@ -1040,6 +1042,16 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
                             u64{index_offset} * (out.index32 ? 4 : 2);
     }
     return true;
+}
+
+void DescribeLayerProgram(const void* info, TranslatedProgram& out) {
+    const auto& program = *static_cast<const Shader::Info*>(info);
+    out.hash = program.pgm_hash;
+    FillBindings(program, out);
+}
+
+u32 BindlessTableSize() {
+    return Shader::BINDLESS_IMAGE_TABLE_SIZE;
 }
 
 void ListProgramImages(const void* program, const u32* flat, u32 flat_dwords,
