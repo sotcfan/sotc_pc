@@ -25,6 +25,7 @@
 #include "video_core/amdgpu/resource.h"
 #include "video_core/amdgpu/tiling.h"
 #include "video_core/renderer_vulkan/liverpool_to_vk.h"
+#include <magic_enum/magic_enum.hpp>
 #include "video_core/texture_cache/image_info.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/host_shaders/tiling_macro_8_comp.h"
@@ -1039,6 +1040,59 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
                             u64{index_offset} * (out.index32 ? 4 : 2);
     }
     return true;
+}
+
+void ListProgramImages(const void* program, const u32* flat, u32 flat_dwords,
+                       std::vector<ImageRef>& out) {
+    const auto& info = *static_cast<const Shader::Info*>(program);
+    // The T#s are read from the caller's flattened user data through the user data snapshot
+    // stage B uses (Shader::Info::UdSnapshot, thread-local), as gpu::ListProgramBuffers does.
+    auto& snapshot = Shader::Info::ud_snapshots[0];
+    const auto saved = snapshot;
+    const u32 saved_count = Shader::Info::num_ud_snapshots;
+    snapshot = {.info = &info,
+                .user_data = {flat, std::min<u32>(flat_dwords, 16)},
+                .flat = {flat, flat_dwords},
+                .pgm_base = info.pgm_base,
+                .patches = {}};
+    Shader::Info::num_ud_snapshots = 1;
+    for (const auto& desc : info.images) {
+        const AmdGpu::Image sharp = desc.GetSharp(info);
+        if (sharp.Address() == 0 || sharp.GetDataFmt() == AmdGpu::DataFormat::FormatInvalid ||
+            !magic_enum::enum_contains(sharp.GetDataFmt()) ||
+            !magic_enum::enum_contains(sharp.GetNumberFmt())) {
+            continue;
+        }
+        ImageRef& ref = out.emplace_back();
+        static_assert(sizeof(sharp) == sizeof(ref.sharp));
+        std::memcpy(ref.sharp.data(), &sharp, sizeof(sharp));
+        ref.resource = &desc;
+        ref.written = desc.is_written;
+        ref.depth = desc.is_depth;
+    }
+    Shader::Info::num_ud_snapshots = saved_count;
+    snapshot = saved;
+}
+
+void DescribeImage(const ImageRef& ref, ImageBinding& image) {
+    AmdGpu::Image sharp;
+    std::memcpy(&sharp, ref.sharp.data(), sizeof(sharp));
+    const auto& desc = *static_cast<const Shader::ImageResource*>(ref.resource);
+    image.address = sharp.Address();
+    image.width = sharp.width + 1;
+    image.height = sharp.height + 1;
+    image.depth = sharp.depth + 1;
+    image.pitch = sharp.Pitch();
+    image.base_level = sharp.base_level;
+    image.last_level = sharp.last_level;
+    image.type = static_cast<u32>(sharp.GetType());
+    image.data_format = static_cast<u32>(sharp.GetDataFmt());
+    image.number_format = static_cast<u32>(sharp.GetNumberFmt());
+    image.tile_mode = static_cast<u32>(sharp.GetTileMode());
+    image.written = desc.is_written;
+    image.atomic = desc.is_atomic;
+    image.depth_image = desc.is_depth;
+    FillImage(image, sharp, desc);
 }
 
 } // namespace render::translate

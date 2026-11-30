@@ -298,4 +298,20 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
 // thread (the SRT walker it runs is not thread-safe). Returns false with `error` set.
 bool TranslateCompute(const ComputeProgram& program, TranslatedProgram& out, std::string& error);
 
+// --- the native renderer's resources (src/render/native) -------------------------------------
+
+// An image a program uses, as its T# says, for flattened user data the caller gives.
+struct ImageRef {
+    std::array<u32, 8> sharp{}; // the T# (AmdGpu::Image)
+    const void* resource = nullptr; // the program's Shader::ImageResource (DescribeImage)
+    bool written = false, depth = false;
+};
+// The images (T#s) program `info` (the GPU layer's Shader::Info, from gpu::SetProgramObserver)
+// uses for flattened user data `flat`; null T#s and invalid formats are left out. Any thread.
+void ListProgramImages(const void* info, const u32* flat, u32 flat_dwords,
+                       std::vector<ImageRef>& out);
+// What the native renderer needs to make and view the image of `ref` (as FillBindings does for a
+// translated program). Any thread.
+void DescribeImage(const ImageRef& ref, ImageBinding& out);
+
 } // namespace render::translate

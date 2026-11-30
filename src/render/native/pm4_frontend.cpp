@@ -23,6 +23,7 @@
 #include "loader/crash.h"
 #include "hle/kernel/gpu_memory.h"
 #include "render/native/memory_mirror.h"
+#include "render/shader_translate.h"
 #include "render/vulkan/device.h"
 
 namespace render::native {
@@ -638,7 +639,39 @@ private:
                 for (const auto& range : buffers) {
                     NoteBuffer(range);
                 }
+                // N3c: the images (T#s).
+                images.clear();
+                translate::ListProgramImages(it->second.info, flat.data(),
+                                             static_cast<u32>(flat.size()), images);
+                for (const auto& ref : images) {
+                    NoteImage(ref);
+                }
             }
+        }
+    }
+
+    // N3c statistics: image bindings and the distinct images they are (address, size, format),
+    // described once per T# (DescribeImage builds the layout and detiling parameters).
+    void NoteImage(const translate::ImageRef& ref) {
+        ++stats.image_bindings;
+        ImageKey key{ref.sharp, ref.resource};
+        auto it = described.find(key);
+        if (it == described.end()) {
+            ++stats.images_described;
+            translate::ImageBinding binding;
+            translate::DescribeImage(ref, binding);
+            it = described.emplace(key, std::move(binding)).first;
+        }
+        const auto& image = it->second;
+        const u64 identity = image.address ^ (u64{image.guest_size} << 40) ^ (u64{image.vk_format} << 20);
+        if (seen_images.insert(identity).second) {
+            ++stats.distinct_images;
+            stats.distinct_image_bytes += image.guest_size;
+            stats.distinct_tiled += image.tiled;
+            stats.distinct_no_detiler += image.tiled && !image.tiling_spirv;
+            stats.distinct_storage += image.storage;
+            stats.distinct_block += image.block;
+            stats.distinct_depth += image.depth_image;
         }
     }
 
@@ -965,6 +998,14 @@ private:
                          stage, diff.count, diff.mine, diff.layer);
             }
         }
+        LOG_INFO("Native",
+                 "frontend: images: {} bindings, {} T#s described; {} distinct images ({:.0f} MiB) "
+                 "since start: {} tiled ({} without a detiler), {} block-compressed, {} storage, "
+                 "{} depth",
+                 stats.image_bindings, stats.images_described, seen_images.size(),
+                 (total_image_bytes += stats.distinct_image_bytes) / double(1 << 20), total_tiled += stats.distinct_tiled,
+                 total_no_detiler += stats.distinct_no_detiler, total_block += stats.distinct_block,
+                 total_storage += stats.distinct_storage, total_depth += stats.distinct_depth);
         if (mirror) {
             LOG_INFO("Native", "mirror at use: {} pages compared, {} different (first {:#x}), {} "
                                "written by the layer's GPU",
@@ -1020,6 +1061,9 @@ private:
         u64 buffer_bindings = 0, buffer_bytes = 0, huge_buffers = 0;
         u64 largest_size = 0, largest_address = 0;
         u64 use_checked = 0, use_different = 0, use_layer_gpu = 0, use_first_different = 0;
+        u64 image_bindings = 0, images_described = 0;
+        u64 distinct_images = 0, distinct_image_bytes = 0, distinct_tiled = 0, distinct_no_detiler = 0,
+            distinct_storage = 0, distinct_block = 0, distinct_depth = 0;
         std::unordered_set<u64> pages_read, pages_written;
         std::map<u64, Difference> flat_differences; // by program
         std::array<u64, 256> opcodes{};
@@ -1059,6 +1103,26 @@ private:
     std::unordered_map<u64, ProgramWalker> walkers;
     std::vector<u64> read_log = std::vector<u64>(1 << 16); // the walker's (unused here)
     std::vector<gpu::BufferRange> buffers; // ListProgramBuffers' output (scratch)
+    std::vector<translate::ImageRef> images; // ListProgramImages' output (scratch)
+    // N3c: descriptions by T# (and resource: the view depends on how the shader uses it).
+    struct ImageKey {
+        std::array<u32, 8> sharp;
+        const void* resource;
+        bool operator==(const ImageKey&) const = default;
+    };
+    struct ImageKeyHash {
+        size_t operator()(const ImageKey& key) const {
+            u64 hash = reinterpret_cast<u64>(key.resource);
+            for (const u32 word : key.sharp) {
+                hash = (hash ^ word) * 0x100000001B3ull;
+            }
+            return hash;
+        }
+    };
+    std::unordered_map<ImageKey, translate::ImageBinding, ImageKeyHash> described;
+    std::unordered_set<u64> seen_images; // identities of the distinct images (since start)
+    u64 total_image_bytes = 0, total_tiled = 0, total_no_detiler = 0, total_block = 0,
+        total_storage = 0, total_depth = 0;
     std::array<std::vector<u32>, 7> awaiting_flats;
     std::array<std::vector<u32>, 7> awaiting_speculative;
     bool awaiting_pipeline = false;       // OnLayerPipeline compares awaiting_programs
