@@ -149,6 +149,11 @@ private:
     // The dynamic loads' page table (one device address per 64 KiB page of the 40-bit space,
     // pointing into the mirror) and fault buffer (a bit per page).
     vk::HostBuffer page_table, fault_buffer;
+    // The GDS (Shader::BufferType::GdsBuffer, DMA_DATA to or from it): 64 KiB.
+    vk::HostBuffer gds;
+    bool EnsureGds();
+    // A range of game memory (or of the GDS) as a buffer and offset.
+    bool Range(u64 address, u64 size, bool in_gds, VkBuffer& buffer, u64& offset);
     u64 page_table_mirror_size = 0; // the mirror's size when the table was filled
 
     // Continuous recording.
@@ -182,6 +187,14 @@ public:
     // `state_key`: what the pipeline depends on (the frontend's state cache key); `indirect_args`:
     // the game address of an indirect draw's arguments (0: a direct draw).
     std::string RecordDraw(const Draw& draw, u64 state_key, u64 indirect_args);
+    // The command processor's own memory writes, in order with the work (the GPU layer runs
+    // them on its GPU; the native renderer has to too): a fill or a copy (DMA_DATA; `gds`: the
+    // address is in the GDS, the GPU's small global data share), written dwords (WRITE_DATA, the
+    // data an end-of-pipe event writes). False when the range is not in the mirror.
+    bool RecordFill(u64 address, u64 size, u32 value, bool gds);
+    bool RecordCopy(u64 destination, bool destination_gds, u64 source, bool source_gds, u64 size);
+    bool RecordWrite(u64 address, const u32* data, u32 dwords);
+
     // Submits the batch being recorded (if any).
     void SubmitBatch();
     // Called right before a batch is submitted (the memory mirror is brought up to date then:
@@ -190,8 +203,12 @@ public:
     // Record only (SOTC_NATIVE_RUN=record): batches are recorded and dropped, never submitted —
     // the CPU's cost measured without running anything on the GPU.
     bool record_only = false;
+    // Synchronous (SOTC_NATIVE_RUN=sync): small batches, each waited for before the layer goes
+    // on — in shadow mode the native renderer then reads memory at the time the layer does
+    // (diagnostics: the game writes data once the layer's GPU is done with it, not ours).
+    bool synchronous = false;
     struct Counters {
-        u64 items = 0, batches = 0, pipelines_made = 0, uploads = 0, waits = 0;
+        u64 items = 0, batches = 0, pipelines_made = 0, uploads = 0, waits = 0, memory_ops = 0;
     };
     Counters counters;
 };

@@ -101,6 +101,8 @@ namespace render::vk {
     X(vkCmdDrawIndirect)                                                                          \
     X(vkCmdWriteBufferMarkerAMD)                                                                  \
     X(vkCmdDispatchIndirect)                                                                      \
+    X(vkCmdFillBuffer)                                                                            \
+    X(vkCmdUpdateBuffer)                                                                          \
     X(vkCmdSetViewport)                                                                           \
     X(vkCmdSetScissor)                                                                            \
     X(vkCmdSetBlendConstants)                                                                     \

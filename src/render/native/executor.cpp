@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <string_view>
 
 #include "common/log.h"
 #include "gpu/gpu.h"
@@ -438,6 +439,10 @@ std::string Executor::BindStage(Binder& binder, const Stage& stage, VkShaderStag
             binder.buffers.push_back({VK_NULL_HANDLE, 0, VK_WHOLE_SIZE});
             break;
         default:
+            if (std::string_view{b.name} == "gds" && EnsureGds()) {
+                binder.buffers.push_back({gds.buffer, 0, gds.size});
+                break;
+            }
             return std::format("skip: special buffer {}", b.name);
         }
         binder.Add(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stage_bit, binder.buffers.size() - 1);
@@ -1497,6 +1502,10 @@ void Executor::SubmitBatch() {
     }
     if (!device.Submit(batch.cmd, batch.fence)) {
         ReportLost();
+    } else if (synchronous &&
+               api.vkWaitForFences(device.handle(), 1, &batch.fence, VK_TRUE, ~0ull) !=
+                   VK_SUCCESS) {
+        ReportLost();
     }
     batch.recording = false;
     batch.in_flight = true;
@@ -1620,7 +1629,7 @@ std::string Executor::RecordDispatch(const Dispatch& d) {
                .count = d.groups[0], .instances = d.groups[1] * d.groups[2],
                .indirect = d.indirect_args != 0});
     ++counters.items;
-    if (++batch->items >= 2048) {
+    if (++batch->items >= (synchronous ? 32u : 2048u)) {
         SubmitBatch();
     }
     return "";
@@ -1900,10 +1909,98 @@ std::string Executor::RecordDraw(const Draw& d, u64 state_key, u64 indirect_args
                .draw = true,
                .indirect = indirect_args != 0});
     ++counters.items;
-    if (++batch->items >= 2048) {
+    if (++batch->items >= (synchronous ? 32u : 2048u)) {
         SubmitBatch();
     }
     return "";
+}
+
+
+// --- the command processor's memory writes ----------------------------------------------------
+
+bool Executor::EnsureGds() {
+    if (gds.buffer) {
+        return true;
+    }
+    if (!device.CreateMappedVramBuffer(64 * 1024, gds)) {
+        return false;
+    }
+    std::memset(gds.data, 0, 64 * 1024);
+    return true;
+}
+
+bool Executor::Range(u64 address, u64 size, bool in_gds, VkBuffer& buffer, u64& offset) {
+    if (in_gds) {
+        if (!EnsureGds() || address + size > gds.size) {
+            return false;
+        }
+        buffer = gds.buffer;
+        offset = address;
+        return true;
+    }
+    return mirror.Locate(address, size, buffer, offset);
+}
+
+namespace {
+
+// Orders a command processor write with the work around it (everything before is done, what
+// comes after sees it): the same full barrier as between items.
+void TransferBarrier(const vk::Api& api, VkCommandBuffer cmd) {
+    const VkMemoryBarrier barrier{
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+    };
+    api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier, 0, nullptr, 0,
+                             nullptr);
+}
+
+} // namespace
+
+bool Executor::RecordFill(u64 address, u64 size, u32 value, bool in_gds) {
+    Batch* batch = CurrentBatch();
+    VkBuffer buffer;
+    u64 offset;
+    // vkCmdFillBuffer works in whole dwords at dword offsets (the game's fills are).
+    if (!batch || size == 0 || (address & 3) || (size & 3) ||
+        !Range(address, size, in_gds, buffer, offset)) {
+        return false;
+    }
+    TransferBarrier(device.api(), batch->cmd);
+    device.api().vkCmdFillBuffer(batch->cmd, buffer, offset, size, value);
+    ++counters.memory_ops;
+    return true;
+}
+
+bool Executor::RecordCopy(u64 destination, bool destination_gds, u64 source, bool source_gds,
+                          u64 size) {
+    Batch* batch = CurrentBatch();
+    VkBuffer dst, src;
+    u64 dst_offset, src_offset;
+    if (!batch || size == 0 || !Range(destination, size, destination_gds, dst, dst_offset) ||
+        !Range(source, size, source_gds, src, src_offset)) {
+        return false;
+    }
+    TransferBarrier(device.api(), batch->cmd);
+    const VkBufferCopy region{src_offset, dst_offset, size};
+    device.api().vkCmdCopyBuffer(batch->cmd, src, dst, 1, &region);
+    ++counters.memory_ops;
+    return true;
+}
+
+bool Executor::RecordWrite(u64 address, const u32* data, u32 dwords) {
+    Batch* batch = CurrentBatch();
+    VkBuffer buffer;
+    u64 offset;
+    if (!batch || dwords == 0 || dwords > 16384 || (address & 3) ||
+        !Range(address, u64{dwords} * 4, false, buffer, offset)) {
+        return false;
+    }
+    TransferBarrier(device.api(), batch->cmd);
+    device.api().vkCmdUpdateBuffer(batch->cmd, buffer, offset, u64{dwords} * 4, data);
+    ++counters.memory_ops;
+    return true;
 }
 
 } // namespace render::native

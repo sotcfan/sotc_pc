@@ -63,6 +63,7 @@ constexpr u32 SetUconfigReg = 0x79;
 constexpr u32 DrawIndexIndirectCountMulti = 0x9D;
 constexpr u32 WaitRegMem = 0x3C;
 constexpr u32 WriteData = 0x37;
+constexpr u32 DmaData = 0x50;
 constexpr u32 EventWriteEop = 0x47;
 constexpr u32 EventWriteEos = 0x48;
 constexpr u32 ReleaseMem = 0x49;
@@ -227,6 +228,11 @@ public:
         }
         const u32 opcode = (header >> 8) & 0xFF;
         const bool draw = IsDraw(opcode);
+        if (run_native && executor && !draw && !IsDispatch(opcode)) {
+            std::scoped_lock lock{mutex};
+            RecordMemoryOp(packet, opcode);
+            return;
+        }
         if (!draw && !IsDispatch(opcode)) {
             return;
         }
@@ -401,6 +407,67 @@ public:
         mix(draw.logic_op_enable | draw.logic_op << 1);
         mix(draw.patch_points ? draw.tcs_spirv.size() : 0); // rect lists' own tessellation shaders
         return true;
+    }
+
+    // N4d-3: the command processor's memory writes, in order with the work (the layer runs them
+    // on its GPU, so the mirror never sees them): DMA_DATA fills and copies (memory and GDS),
+    // WRITE_DATA, and the data end-of-pipe/end-of-shader events and RELEASE_MEM write.
+    void RecordMemoryOp(const u32* p, u32 opcode) {
+        const u32 count = (p[0] >> 16) & 0x3FFF; // body dwords - 1
+        bool recorded = false, known = true;
+        switch (opcode) {
+        case op::DmaData: {
+            if (p[4] == 0x3022C) { // a register write the layer skips too
+                return;
+            }
+            const u32 dst_sel = (p[1] >> 20) & 3, src_sel = (p[1] >> 29) & 3;
+            const u64 src = u64{p[2]} | (u64{p[3]} << 32);
+            const u64 dst = u64{p[4]} | (u64{p[5]} << 32);
+            const u64 bytes = p[6] & 0x1FFFFF;
+            const bool dst_gds = dst_sel == 1, src_gds = src_sel == 1;
+            if (src_sel == 2) { // data
+                recorded = executor->RecordFill(dst_gds ? p[4] : dst, bytes, p[2], dst_gds);
+            } else {
+                recorded = executor->RecordCopy(dst_gds ? p[4] : dst, dst_gds,
+                                                src_gds ? p[2] : src, src_gds, bytes);
+            }
+            break;
+        }
+        case op::WriteData: {
+            const u64 address = u64{p[2]} | (u64{p[3]} << 32);
+            recorded = count >= 3 && executor->RecordWrite(address, p + 4, count - 2);
+            break;
+        }
+        case op::EventWriteEop:
+        case op::ReleaseMem: {
+            const bool release = opcode == op::ReleaseMem;
+            const u32 data_sel = ((release ? p[2] : p[3]) >> 29) & 7;
+            const u64 address = release ? (u64{p[3]} | (u64{p[4] & 0xFFFF} << 32))
+                                        : (u64{p[2]} | (u64{p[3] & 0xFFFF} << 32));
+            const u32* data = release ? p + 5 : p + 4;
+            if (data_sel == 1 || data_sel == 2) { // 32 or 64 bits of data
+                recorded = executor->RecordWrite(address, data, data_sel);
+            } else {
+                known = data_sel == 0; // no data; GPU clocks and counters are not written yet
+            }
+            break;
+        }
+        case op::EventWriteEos: {
+            const u32 command = (p[3] >> 29) & 7;
+            const u64 address = u64{p[2]} | (u64{p[3] & 0xFFFF} << 32);
+            if (command == 2) { // a fence value
+                recorded = executor->RecordWrite(address, p + 4, 1);
+            } else if (command == 1) { // GDS dwords into memory
+                recorded = executor->RecordCopy(address, false, p[4] & 0xFFFF, true,
+                                                u64{p[4] >> 16} * 4);
+            }
+            break;
+        }
+        default:
+            return; // nothing written to memory
+        }
+        ++run_results[recorded ? "memory op recorded"
+                               : known ? "memory op not recorded" : "memory op not supported"];
     }
 
     // N4d-3 (SOTC_NATIVE_RUN=1): every draw and dispatch the layer runs is recorded natively
@@ -1970,6 +2037,7 @@ void InstallFrontend() {
                 g_frontend->executor->before_submit = [] { g_frontend->mirror->Flush(); };
                 const char* run = std::getenv("SOTC_NATIVE_RUN");
                 g_frontend->executor->record_only = run && std::string{run} == "record";
+                g_frontend->executor->synchronous = run && std::string{run} == "sync";
                 gpu::SetCpuWriteObserver([](std::uint64_t address, std::uint64_t size) {
                     g_frontend->mirror->NoteCpuWrite(address, size);
                 });
