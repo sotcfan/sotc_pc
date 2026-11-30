@@ -504,6 +504,7 @@ private:
     /// own, see DrawLanes::TargetSignature). Stage B only.
     struct LaneTargets {
         bool valid = false;
+        u64 version = 0; ///< bumped whenever noted
         RenderState state{};
         std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS> color{};
         VideoCore::ImageId depth{};

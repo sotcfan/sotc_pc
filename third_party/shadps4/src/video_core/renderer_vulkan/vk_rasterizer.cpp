@@ -281,10 +281,16 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         // the arenas as batch sync keeps them, and record deferred commands only.
         const char* lanes_env = std::getenv("SOTC_DRAW_LANES");
         const int num_lanes = lanes_env ? std::atoi(lanes_env) : 0;
-        if (num_lanes > 0) {
+        // SOTC_LEAN_DRAWS=1 alone: stage B's own lean path, no lane threads.
+        const char* lean_env = std::getenv("SOTC_LEAN_DRAWS");
+        const bool lean = lean_env && lean_env[0] == '1';
+        if (num_lanes > 0 || lean) {
             if (VideoCore::BufferCache::BatchReads() && scheduler.IsRecordingDeferred()) {
-                draw_lanes = std::make_unique<DrawLanes>(*this, static_cast<u32>(num_lanes));
-                draw_pipe->SetBatchHandler(&DrawLanes::Batch);
+                draw_lanes =
+                    std::make_unique<DrawLanes>(*this, static_cast<u32>(std::max(num_lanes, 0)));
+                if (num_lanes > 0) {
+                    draw_pipe->SetBatchHandler(&DrawLanes::Batch);
+                }
             } else {
                 LOG_WARNING(Render_Vulkan, "SOTC_DRAW_LANES needs SOTC_BATCH_SYNC=1, "
                                            "SOTC_BATCH_READS=1 and threaded recording: off");
@@ -302,6 +308,7 @@ Rasterizer::~Rasterizer() {
 void Rasterizer::NoteLaneTargets(const GraphicsPipeline* pipeline, const RenderState& state) {
     // sotcport (draw lanes): the render pass a run of draws after this one may continue in.
     auto& targets = lane_targets;
+    ++targets.version;
     targets.valid = !attachment_feedback_loop && !fsr_display_target;
     if (!targets.valid) {
         return;
@@ -622,6 +629,12 @@ void Rasterizer::Draw(bool is_indexed, u32 index_offset) {
 
 void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset) {
     ++work_since_flush; // sotcport: see MaybeFlushEarly
+    // sotcport (SOTC_LEAN_DRAWS): a read-only draw in the render pass already open.
+    if (draw_lanes && draw_lanes->LeanDraws() && DrawPipe::OnStageB() &&
+        draw_lanes->TryInline(pipeline, is_indexed, index_offset, nullptr,
+                              packet_regs_changed)) {
+        return;
+    }
     const auto& regs = GpuRegs();
     PrepareRenderState(pipeline);
     if (!BindResources(pipeline)) {
@@ -737,6 +750,11 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
                                     const IndirectDraw& indirect) {
     ++work_since_flush; // sotcport: see MaybeFlushEarly
     if (TryChainIndirectDraw(pipeline, is_indexed, indirect)) {
+        return;
+    }
+    // sotcport (SOTC_LEAN_DRAWS): see DrawRecord.
+    if (draw_lanes && draw_lanes->LeanDraws() && DrawPipe::OnStageB() &&
+        draw_lanes->TryInline(pipeline, is_indexed, 0, &indirect, packet_regs_changed)) {
         return;
     }
     const VAddr arg_address = indirect.arg_address;

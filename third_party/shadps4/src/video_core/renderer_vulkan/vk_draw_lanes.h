@@ -60,6 +60,16 @@ public:
     /// only through buffer addresses and the global image table).
     static bool IsLanePipeline(const GraphicsPipeline& pipeline);
 
+    /// sotcport (SOTC_LEAN_DRAWS=1): stage B records a draw through the lean path itself, when
+    /// it can (the same conditions as a lane's draw: read-only pipeline, the render pass the last
+    /// fully bound draw left open, nothing to upload or transition): ~0.5 us instead of a full
+    /// binding's ~1.6-2 us. False when stage B has to take the full path.
+    bool TryInline(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset,
+                   const Rasterizer::IndirectDraw* indirect, bool regs_changed);
+    [[nodiscard]] bool LeanDraws() const noexcept {
+        return lean_draws;
+    }
+
 private:
     struct Chunk;
     struct Lane;
@@ -76,12 +86,26 @@ private:
     u32 RunChunks(u32 count);
     void RunLane(Lane& lane);
     void WorkerLoop(std::stop_token stop, u32 index);
-    bool DrawOne(Lane& lane, Chunk& chunk, const Rasterizer::AppliedPacket& applied,
-                 const u8* data);
+    /// A draw as the lean path takes it (from a packet on a lane, or stage B's own).
+    struct LeanDraw {
+        const GraphicsPipeline* pipeline;
+        const Rasterizer::StageState* state;
+        const Rasterizer::IndirectDraw* indirect; ///< null for a direct draw
+        u32 index_offset;
+        bool is_indexed;
+        bool regs_changed; ///< since the packet before (the target check is kept otherwise)
+    };
+    bool DrawOne(Lane& lane, Chunk& chunk, const LeanDraw& draw);
+    bool PipelineEligible(const GraphicsPipeline* pipeline);
     void Merge(Chunk& chunk);
 
     Rasterizer& rasterizer;
     u32 num_lanes;        ///< stage B and the threads
+    bool lean_draws = false; ///< SOTC_LEAN_DRAWS: TryInline
+    std::unique_ptr<Lane> inline_lane;   ///< TryInline's scratch
+    std::unique_ptr<Chunk> inline_chunk; ///< TryInline's effects, merged after each draw
+    u64 inline_draws = 0, inline_misses = 0; ///< statistics
+    std::array<u64, 20> inline_reasons{};
     u32 min_run;          ///< SOTC_DRAW_LANES_MIN: fewer draws than this are left to stage B
     u32 chunk_size;       ///< SOTC_DRAW_LANES_CHUNK: draws a lane takes at a time
     u64 bytes_per_draw;   ///< stream buffer room per draw for the flattened user data

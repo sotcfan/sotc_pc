@@ -135,6 +135,7 @@ struct DrawLanes::Chunk {
     u8* data = nullptr;
     u64 offset = 0;
     u64 left = 0;
+    bool direct = false; ///< inline on stage B: flattened user data from the stream buffer
 
     void Reset(u32 first_, u32 count_) {
         first = first_;
@@ -176,6 +177,7 @@ struct DrawLanes::Lane {
     u32 applied = 0; ///< packets of the run applied to `state`
     Rasterizer::BlockSet written; ///< register blocks the run's packets wrote in `state`
     u64 copy_cycles = 0, draw_cycles = 0; ///< statistics, this run
+    u64 chained = 0; ///< statistics: draws chained onto the one before
     u32 chunks_run = 0;
     std::vector<u32> signature;
     Pipeline::DescriptorWrites set_writes;
@@ -201,8 +203,14 @@ struct DrawLanes::Lane {
         std::vector<u64> words; ///< every stage's program, user data and flattened user data
     } chain;
 
+    // The last target signature check that passed (see DrawOne).
+    bool signature_ok = false;
+    const GraphicsPipeline* signature_pipeline = nullptr;
+    u64 signature_version = ~u64{0};
+
     void NewChunk() {
         chain.valid = false;
+        signature_ok = false;
         seen_images.fill({});
         seen_samplers.fill(nullptr);
     }
@@ -234,6 +242,12 @@ DrawLanes::DrawLanes(Rasterizer& rasterizer_, u32 num_threads)
     bytes_per_draw = Common::AlignUp(u64{std::max(EnvU32("SOTC_DRAW_LANES_BYTES", 2048), 256u)},
                                      u64{256});
     report_stats = std::getenv("SOTC_DRAW_LANES_STATS") != nullptr;
+    {
+        const char* env = std::getenv("SOTC_LEAN_DRAWS");
+        lean_draws = env && env[0] == '1';
+    }
+    inline_lane = std::make_unique<Lane>();
+    inline_chunk = std::make_unique<Chunk>();
     run.reserve(MaxRunPackets * 2);
     for (u32 i = 0; i < num_lanes; ++i) {
         lanes.push_back(std::make_unique<Lane>());
@@ -245,6 +259,47 @@ DrawLanes::DrawLanes(Rasterizer& rasterizer_, u32 num_threads)
     LOG_INFO(Render_Vulkan, "draw lanes on: {} threads besides stage B, runs of {}+ draws, "
                             "chunks of {}",
              num_threads, min_run, chunk_size);
+}
+
+bool DrawLanes::PipelineEligible(const GraphicsPipeline* pipeline) {
+    const auto [it, inserted] = eligible.try_emplace(pipeline, false);
+    if (inserted) {
+        it->second = IsLanePipeline(*pipeline);
+    }
+    return it->second;
+}
+
+bool DrawLanes::TryInline(const GraphicsPipeline* pipeline, bool is_indexed, u32 index_offset,
+                          const Rasterizer::IndirectDraw* indirect, bool regs_changed) {
+    if (!PipelineEligible(pipeline) || !CanFork()) {
+        return false;
+    }
+    auto& r = rasterizer;
+    Lane& lane = *inline_lane;
+    Chunk& chunk = *inline_chunk;
+    chunk.Reset(0, 1);
+    chunk.direct = true;
+    const LeanDraw draw{pipeline, r.pipe_state.get(), indirect, index_offset, is_indexed,
+                        regs_changed};
+    if (!DrawOne(lane, chunk, draw)) {
+        ++inline_misses;
+        ++inline_reasons[std::min<u32>(chunk.reason, inline_reasons.size() - 1)];
+        lane.chain.valid = false;
+        if (report_stats) {
+            Report();
+        }
+        return false;
+    }
+    Merge(chunk);
+    // The bindings stage B keeps for its next draw are not this draw's.
+    r.bind_memo.packet = ~u64{0};
+    r.indirect_chain.packet = ~u64{0};
+    ++inline_draws;
+    r.scheduler.KickRecording();
+    if (report_stats) {
+        Report();
+    }
+    return true;
 }
 
 DrawLanes::~DrawLanes() {
@@ -344,11 +399,7 @@ bool DrawLanes::Classify(const u8* data) {
     if (header.full_regs || header.game_sync || header.verify) {
         return false;
     }
-    const auto [it, inserted] = eligible.try_emplace(header.pipeline, false);
-    if (inserted) {
-        it->second = IsLanePipeline(*static_cast<const GraphicsPipeline*>(header.pipeline));
-    }
-    return it->second;
+    return PipelineEligible(static_cast<const GraphicsPipeline*>(header.pipeline));
 }
 
 bool DrawLanes::CanFork() const {
@@ -663,7 +714,14 @@ void DrawLanes::RunLane(Lane& lane) {
             const auto applied = Rasterizer::ApplyPacket(*lane.state, packet.view.data,
                                                          packet.view.size, &lane.written);
             lane.applied = chunk.first + i + 1;
-            if (!DrawOne(lane, chunk, applied, packet.view.data)) {
+            const auto& header = *reinterpret_cast<const PacketHeader*>(packet.view.data);
+            const LeanDraw draw{static_cast<const GraphicsPipeline*>(header.pipeline),
+                                lane.state.get(),
+                                applied.indirect,
+                                header.index_offset,
+                                header.is_indexed != 0,
+                                applied.regs_changed};
+            if (!DrawOne(lane, chunk, draw)) {
                 break;
             }
             ++chunk.done;
@@ -678,15 +736,21 @@ void DrawLanes::RunLane(Lane& lane) {
     Rasterizer::stage_state = nullptr;
 }
 
-bool DrawLanes::DrawOne(Lane& lane, Chunk& chunk, const Rasterizer::AppliedPacket& applied,
-                        const u8* data) {
+bool DrawLanes::DrawOne(Lane& lane, Chunk& chunk, const LeanDraw& draw) {
     auto& r = rasterizer;
-    const auto& header = *reinterpret_cast<const PacketHeader*>(data);
-    const auto* pipeline = static_cast<const GraphicsPipeline*>(header.pipeline);
-    const auto& state = *lane.state;
+    const auto* pipeline = draw.pipeline;
+    const auto& state = *draw.state;
     const auto& regs = state.regs;
-    const bool is_indexed = header.is_indexed;
-    const bool indirect = applied.kind == Rasterizer::PacketKind::DrawIndirect;
+    const bool is_indexed = draw.is_indexed;
+    const bool indirect = draw.indirect != nullptr;
+    // What the rest reads as the packet's (see Rasterizer::AppliedPacket).
+    struct {
+        const Rasterizer::IndirectDraw* indirect;
+        bool regs_changed;
+    } const applied{draw.indirect, draw.regs_changed};
+    struct {
+        u32 index_offset;
+    } const header{draw.index_offset};
     auto& scheduler = r.scheduler;
     const auto fail = [&](u32 reason) {
         chunk.reason = reason;
@@ -694,6 +758,18 @@ bool DrawLanes::DrawOne(Lane& lane, Chunk& chunk, const Rasterizer::AppliedPacke
     };
     // Room for a piece of the flattened user data in the run's part of the stream buffer.
     const auto allocate = [&](u64 size, u64 alignment, u8*& out, u64& out_offset) {
+        if (chunk.direct) {
+            // Inline on stage B (TryInline): straight from the stream buffer.
+            auto& stream = r.buffer_cache.GetStreamBuffer();
+            const auto [data, offset] = stream.Map(size, alignment);
+            if (!data) {
+                return false;
+            }
+            stream.Commit();
+            out = data;
+            out_offset = offset;
+            return true;
+        }
         size = Common::AlignUp(size, alignment);
         if (size > chunk.left) {
             const u64 piece = Common::AlignUp(std::max(u64{chunk_size} * bytes_per_draw, size),
@@ -731,9 +807,19 @@ bool DrawLanes::DrawOne(Lane& lane, Chunk& chunk, const Rasterizer::AppliedPacke
     };
 
     // The render pass of the run (else the targets would be looked up and maybe transitioned).
-    DrawLanes::TargetSignature(regs, state.cb_extent, state.db_extent, *pipeline, lane.signature);
-    if (lane.signature != r.lane_targets.signature) {
-        return fail(ReasonTargets);
+    // Not built again while no register changed, for the same pipeline and the same targets.
+    const auto& targets_now = r.lane_targets;
+    if (draw.regs_changed || !lane.signature_ok || lane.signature_pipeline != pipeline ||
+        lane.signature_version != targets_now.version) {
+        lane.signature_ok = false;
+        DrawLanes::TargetSignature(regs, state.cb_extent, state.db_extent, *pipeline,
+                                   lane.signature);
+        if (lane.signature != targets_now.signature) {
+            return fail(ReasonTargets);
+        }
+        lane.signature_ok = true;
+        lane.signature_pipeline = pipeline;
+        lane.signature_version = targets_now.version;
     }
 
     const VAddr args = indirect ? applied.indirect->arg_address + applied.indirect->offset : 0;
@@ -785,6 +871,7 @@ bool DrawLanes::DrawOne(Lane& lane, Chunk& chunk, const Rasterizer::AppliedPacke
             });
             lane.chain.args_end = args + args_size;
             lane.chain.serial = scheduler.RecordSerial();
+            ++lane.chained;
             return true;
         }
     }
@@ -1212,6 +1299,23 @@ void DrawLanes::Report() {
              stats.draw_cycles / per_ms / seconds,
              stats.draws ? stats.draw_cycles / per_ms * 1e3 / stats.draws : 0.0, per_lane);
     const auto last = now;
+    if (inline_draws || inline_misses) {
+        std::string misses;
+        for (size_t i = 0; i < inline_reasons.size(); ++i) {
+            if (inline_reasons[i]) {
+                misses += fmt::format(" {} {:.0f}/s",
+                                      i < std::size(ReasonNames) ? ReasonNames[i] : "?",
+                                      inline_reasons[i] / seconds);
+            }
+        }
+        LOG_INFO(Render_Vulkan, "lean draws on stage B: {:.0f}/s ({:.0f}/s chained), {:.0f}/s took "
+                                "the full path:{}",
+                 inline_draws / seconds, inline_lane->chained / seconds, inline_misses / seconds,
+                 misses);
+        inline_lane->chained = 0;
+        inline_draws = inline_misses = 0;
+        inline_reasons.fill(0);
+    }
     stats = {};
     stats.last = last;
 }
