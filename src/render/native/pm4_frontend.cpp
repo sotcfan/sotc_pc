@@ -3,13 +3,17 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <map>
 #include <mutex>
+#include <memory>
 #include <string>
+#include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "common/log.h"
@@ -47,6 +51,10 @@ constexpr u32 SetShReg = 0x76;
 constexpr u32 SetUconfigReg = 0x79;
 constexpr u32 DrawIndexIndirectCountMulti = 0x9D;
 constexpr u32 WaitRegMem = 0x3C;
+constexpr u32 WriteData = 0x37;
+constexpr u32 EventWriteEop = 0x47;
+constexpr u32 EventWriteEos = 0x48;
+constexpr u32 ReleaseMem = 0x49;
 } // namespace op
 
 constexpr u32 NumRegs = 0xD000;
@@ -92,6 +100,18 @@ constexpr std::array<Range, 3> DrawRanges{{
 }};
 
 // What the frontend expects the layer to run next on a queue (validation).
+// A WAIT_REG_MEM on memory: the command processor goes on once (*address & mask) compares as
+// `function` says with `ref`.
+struct Wait {
+    u64 id = 0; // per queue, in order (0: none yet)
+    u64 address = 0;
+    u32 function = 0, ref = 0, mask = 0;
+    bool memory = false;
+    bool gpu_label = false; // a label command packets write (end of pipe, WRITE_DATA...)
+};
+
+using Clock = std::chrono::steady_clock;
+
 struct Expected {
     const u32* packet;
     u32 opcode;
@@ -99,6 +119,15 @@ struct Expected {
     std::array<u64, 7> programs; // program hash by hardware stage (see Programs)
     std::array<std::vector<u32>, 7> flats; // flattened user data by stage (see Flatten)
     bool after_wait = false; // a WAIT_REG_MEM came before it in its submission
+    // N2c: the user data registers of each stage, and the last wait before it on its queue.
+    // Its memory reads (the SRT walk) are made once that wait is satisfied (Resolve).
+    std::array<std::array<u32, 16>, 7> user_data{};
+    Wait wait;
+    bool resolved = false;
+    bool draw = false;
+    // N2c statistics: after a wait on a GPU label, also read at submission (speculatively).
+    std::array<std::vector<u32>, 7> speculative;
+    Clock::time_point submitted, resolved_at;
 };
 
 // Hardware stages, as Shader::HwStage numbers them.
@@ -173,7 +202,7 @@ public:
         // The frontend's next draw or dispatch on this queue should be this packet; skip what
         // the layer did not run (a packet the frontend ran and the layer skipped).
         size_t at = 0;
-        while (at < pending.size() && at < 256 && pending[at].packet != packet) {
+        while (at < pending.size() && at < 256 && pending[at]->packet != packet) {
             ++at;
         }
         if (at == pending.size() || at == 256) {
@@ -186,11 +215,23 @@ public:
         if (awaiting_pipeline) {
             NoPipeline(); // the layer ran the last one without a pipeline (filtered)
         }
-        const Expected item = std::move(pending.front());
+        const std::shared_ptr<Expected> shared = std::move(pending.front());
         pending.pop_front();
+        const Expected& item = *shared;
+        if (!item.resolved) {
+            ++stats.unresolved_at_layer;
+            ++(item.wait.gpu_label ? stats.unresolved_gpu_label : stats.unresolved_cpu_label);
+        } else {
+            const auto now = Clock::now();
+            stats.lead_us += std::chrono::duration<double, std::micro>(now - item.resolved_at).count();
+            stats.resolve_us +=
+                std::chrono::duration<double, std::micro>(item.resolved_at - item.submitted).count();
+            ++stats.timed;
+        }
         Compare(item, draw);
         awaiting_programs = item.programs;
         awaiting_flats = item.flats;
+        awaiting_speculative = item.speculative;
         awaiting_after_wait = item.after_wait;
         awaiting_draw = draw;
         // CB_COLOR_CONTROL's mode and VGT_PRIMITIVE_TYPE, from the compared registers.
@@ -225,9 +266,15 @@ public:
             if (!layer[stage] || layer[stage] != awaiting_programs[stage]) {
                 continue;
             }
+            if (const auto& guess = awaiting_speculative[stage]; !guess.empty()) {
+                const u32 n = std::min<u32>(static_cast<u32>(guess.size()), layer_flat_dwords[stage]);
+                ++(std::equal(guess.begin(), guess.begin() + n, layer_flats[stage])
+                       ? stats.speculative_same
+                       : stats.speculative_different);
+            }
             const auto& mine = awaiting_flats[stage];
             if (mine.empty()) {
-                ++stats.flats_unknown; // the program was not registered yet
+                ++stats.flats_unknown; // not resolved yet (or the program was not registered)
                 continue;
             }
             const u32 count = std::min<u32>(static_cast<u32>(mine.size()), layer_flat_dwords[stage]);
@@ -377,8 +424,31 @@ private:
             case op::Rewind:
                 ++stats.rewinds; // the layer waits for the packet to become valid
                 break;
-            case op::WaitRegMem:
+            case op::WaitRegMem: {
                 waited = true;
+                Wait& wait = waits[qid];
+                ++wait.id;
+                wait.function = body[0] & 7;
+                wait.memory = ((body[0] >> 4) & 1) != 0;
+                wait.address = (u64{body[2]} << 32) | (body[1] & ~3u);
+                wait.ref = body[3];
+                wait.mask = body[4];
+                wait.gpu_label = gpu_labels.contains(wait.address);
+                break;
+            }
+            // Labels the command processor writes (N2c statistics: waits on them depend on the
+            // GPU's progress, not the CPU's).
+            case op::EventWriteEop:
+                gpu_labels.insert((u64{body[2] & 0xFFFF} << 32) | (body[1] & ~3u));
+                break;
+            case op::EventWriteEos:
+                gpu_labels.insert((u64{body[2] & 0xFFFF} << 32) | (body[1] & ~3u));
+                break;
+            case op::ReleaseMem:
+                gpu_labels.insert((u64{body[3] & 0xFFFF} << 32) | (body[2] & ~3u));
+                break;
+            case op::WriteData:
+                gpu_labels.insert((u64{body[2]} << 32) | (body[1] & ~3u));
                 break;
             case op::DispatchDirect:
                 Expect(qid, at, opcode, false);
@@ -421,6 +491,83 @@ private:
     }
 
 public:
+    // N2c: the resolver thread. Per queue, in order: an item whose wait is not known to be
+    // satisfied waits for it (its label in game memory, read through the backing mapping), then
+    // its memory reads are made.
+    void StartResolver() {
+        resolver_on = true;
+        resolver = std::jthread([this](std::stop_token stop) {
+            std::unique_lock lock{mutex};
+            while (!stop.stop_requested()) {
+                bool progress = false, blocked = false;
+                for (u32 qid = 0; qid < NumQueues; ++qid) {
+                    auto& queue = resolve_queues[qid];
+                    while (!queue.empty()) {
+                        Expected& item = *queue.front();
+                        if (item.wait.id > satisfied[qid]) {
+                            if (!WaitSatisfied(item.wait)) {
+                                blocked = true;
+                                break;
+                            }
+                            satisfied[qid] = item.wait.id;
+                        }
+                        Flatten(item);
+                        item.resolved = true;
+                        item.resolved_at = Clock::now();
+                        ++stats.resolved_later;
+                        queue.pop_front();
+                        progress = true;
+                    }
+                }
+                if (!progress) {
+                    // Labels are polled (the GPU layer or the game writes them).
+                    if (blocked) {
+                        lock.unlock();
+                        std::this_thread::sleep_for(std::chrono::microseconds(20));
+                        lock.lock();
+                    } else {
+                        resolver_cv.wait(lock, stop, [&] {
+                            return std::ranges::any_of(resolve_queues,
+                                                       [](const auto& q) { return !q.empty(); });
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    bool WaitSatisfied(const Wait& wait) {
+        if (!wait.memory) {
+            ++stats.waits_on_registers;
+            return true;
+        }
+        const u8* label = hle::kernel::BackingAddress(wait.address);
+        if (!label) {
+            return true;
+        }
+        u32 value;
+        std::memcpy(&value, label, sizeof(value));
+        value &= wait.mask;
+        switch (wait.function) {
+        case 0:
+            return true;
+        case 1:
+            return value < wait.ref;
+        case 2:
+            return value <= wait.ref;
+        case 3:
+            return value == wait.ref;
+        case 4:
+            return value != wait.ref;
+        case 5:
+            return value >= wait.ref;
+        case 6:
+            return value > wait.ref;
+        default:
+            return true;
+        }
+    }
+
     // A program the layer compiled or loaded (its thread): its SRT walker.
     void OnLayerProgram(u64 hash, const void* walker, u32 flat_dwords) {
         std::scoped_lock lock{mutex};
@@ -430,7 +577,7 @@ public:
 private:
     // The flattened user data of each stage, now (at submission): the 16 user data registers,
     // then what the program's SRT walker reads from game memory (through the mirror).
-    void Flatten(u32 qid, bool draw, Expected& item) {
+    void Flatten(Expected& item) {
         for (u32 stage = 0; stage < 7; ++stage) {
             const u64 hash = item.programs[stage];
             if (!hash) {
@@ -440,8 +587,7 @@ private:
             if (it == walkers.end()) {
                 continue;
             }
-            const u32* user_data = draw ? regs.data() + indices.programs[stage] + 4
-                                        : compute[qid].data() + ComputeUserDataWord;
+            const u32* user_data = item.user_data[stage].data();
             auto& flat = item.flats[stage];
             flat.assign(std::max<u32>(it->second.flat_dwords, 16), 0);
             std::memcpy(flat.data(), user_data, 16 * sizeof(u32));
@@ -550,8 +696,41 @@ private:
             ++(draw ? stats.draws : stats.dispatches);
             return;
         }
-        Expected item{packet, opcode, {}, Programs(qid, draw), {}, waited};
-        Flatten(qid, draw, item);
+        auto shared = std::make_shared<Expected>();
+        Expected& item = *shared;
+        item.packet = packet;
+        item.opcode = opcode;
+        item.programs = Programs(qid, draw);
+        item.after_wait = waited;
+        item.draw = draw;
+        item.submitted = Clock::now();
+        for (u32 stage = 0; stage < 7; ++stage) {
+            if (item.programs[stage]) {
+                const u32* user_data = draw ? regs.data() + indices.programs[stage] + 4
+                                            : compute[qid].data() + ComputeUserDataWord;
+                std::memcpy(item.user_data[stage].data(), user_data, 16 * sizeof(u32));
+            }
+        }
+        item.wait = waits[qid];
+        // Resolved now unless a wait before it is not known to be satisfied yet (or items
+        // before it on the queue still wait): then the resolver thread does it, in order.
+        if (resolve_queues[qid].empty() &&
+            (item.wait.id == 0 || item.wait.id <= satisfied[qid] || !resolver_on)) {
+            Flatten(item);
+            item.resolved = true;
+            item.resolved_at = item.submitted;
+            ++stats.resolved_at_submission;
+        } else {
+            if (item.wait.gpu_label) {
+                Expected copy;
+                copy.programs = item.programs;
+                copy.user_data = item.user_data;
+                Flatten(copy);
+                item.speculative = std::move(copy.flats);
+            }
+            resolve_queues[qid].push_back(shared);
+            resolver_cv.notify_one();
+        }
         if (draw) {
             item.registers.reserve(0x700);
             for (const auto& range : DrawRanges) {
@@ -567,7 +746,7 @@ private:
             ++stats.dispatches;
         }
         auto& pending = expected[qid];
-        pending.push_back(std::move(item));
+        pending.push_back(std::move(shared));
         if (pending.size() > 200000) { // the layer stopped consuming: keep memory bounded
             pending.pop_front();
             ++stats.dropped;
@@ -645,6 +824,17 @@ private:
                            "without: {}; waits {}",
                  stats.flats_different_after_wait, stats.flats_different_no_wait,
                  stats.opcodes[op::WaitRegMem]);
+        LOG_INFO("Native",
+                 "frontend: resolved at submission {}, after a wait {}, not yet when the layer got "
+                 "there {} ({} on labels the GPU writes, {} on others); resolved {:.0f} us after "
+                 "submission and {:.0f} us before the layer on average; register waits {}",
+                 stats.resolved_at_submission, stats.resolved_later, stats.unresolved_at_layer,
+                 stats.unresolved_gpu_label, stats.unresolved_cpu_label,
+                 stats.timed ? stats.resolve_us / stats.timed : 0.0,
+                 stats.timed ? stats.lead_us / stats.timed : 0.0, stats.waits_on_registers);
+        LOG_INFO("Native", "frontend: after GPU label waits, read at submission anyway: {} same as "
+                           "the layer, {} different",
+                 stats.speculative_same, stats.speculative_different);
         {
             std::vector<std::pair<u64, Difference>> flat_top(stats.flat_differences.begin(),
                                                              stats.flat_differences.end());
@@ -706,6 +896,10 @@ private:
         u64 flats_same = 0, flats_different = 0, flats_unknown = 0, flats_size_different = 0;
         u64 flats_changed_after = 0, flats_not_memory = 0;
         u64 flats_different_after_wait = 0, flats_different_no_wait = 0;
+        u64 resolved_at_submission = 0, resolved_later = 0, unresolved_at_layer = 0, timed = 0;
+        u64 waits_on_registers = 0, unresolved_gpu_label = 0, unresolved_cpu_label = 0;
+        u64 speculative_same = 0, speculative_different = 0;
+        double lead_us = 0, resolve_us = 0;
         std::map<u64, Difference> flat_differences; // by program
         std::array<u64, 256> opcodes{};
         std::map<u32, Difference> differences;
@@ -722,7 +916,16 @@ private:
     std::vector<std::vector<u32>> compute; // per queue: COMPUTE_* from 0x2E00
     gpu::DrawRegisterIndices indices{};
     std::array<u32, 8> draw_values{};
-    std::array<std::deque<Expected>, NumQueues> expected;
+    std::array<std::deque<std::shared_ptr<Expected>>, NumQueues> expected;
+    // N2c: per queue, the last wait read, the last wait known satisfied, and the items waiting
+    // for the resolver (in order).
+    std::array<Wait, NumQueues> waits{};
+    std::unordered_set<u64> gpu_labels; // addresses command packets write
+    std::array<u64, NumQueues> satisfied{};
+    std::array<std::deque<std::shared_ptr<Expected>>, NumQueues> resolve_queues;
+    std::condition_variable_any resolver_cv;
+    bool resolver_on = false;
+    std::jthread resolver;
     std::unordered_map<u64, u32> footers; // program address -> OrbShdr footer (words)
     // The layer's SRT walkers (Shader::PFN_SrtWalker), by program hash.
     using Walker = u64* (*)(const u32* user_data, u32* flat, u64* read_log);
@@ -733,6 +936,7 @@ private:
     std::unordered_map<u64, ProgramWalker> walkers;
     std::vector<u64> read_log = std::vector<u64>(1 << 16); // the walker's (unused here)
     std::array<std::vector<u32>, 7> awaiting_flats;
+    std::array<std::vector<u32>, 7> awaiting_speculative;
     bool awaiting_pipeline = false;       // OnLayerPipeline compares awaiting_programs
     bool awaiting_draw = false;
     bool awaiting_after_wait = false;
@@ -756,6 +960,9 @@ void InstallFrontend() {
     }
     g_frontend = new Frontend{};
     g_frontend->validate = name == "shadow";
+    if (g_frontend->validate) {
+        g_frontend->StartResolver();
+    }
     gpu::SetSubmitObserver([](u32 queue, u32 vqid, const u32* dcb, u32 dcb_dwords, const u32*,
                               u32) { g_frontend->Submit(queue, vqid, dcb, dcb_dwords); });
     if (g_frontend->validate) {
