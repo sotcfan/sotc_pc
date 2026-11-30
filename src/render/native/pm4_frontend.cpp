@@ -354,6 +354,20 @@ public:
         state.regs.resize(translate::RegisterCount);
         gpu::ReadRegisterFile(state.regs.data());
         gpu::ReadRenderTargetExtents(state.cb_extent.data(), state.db_extent);
+        const u32 opcode = (awaiting_packet[0] >> 8) & 0xFF;
+        if (opcode == op::DrawIndirect || opcode == op::DrawIndexIndirect) {
+            // The arguments the GPU wrote (culling), at the SET_BASE address + the packet's data
+            // offset: brought back into game memory, then read.
+            const u64 args = gpu::ReadIndirectArgsAddress() + awaiting_packet[1];
+            gpu::SyncGuestRange(args, sizeof(state.indirect_args));
+            const u8* data = hle::kernel::BackingAddress(args);
+            if (!data) {
+                ++draw_results["skip: indirect arguments not mapped"];
+                return;
+            }
+            state.indirect = true;
+            std::memcpy(state.indirect_args.data(), data, sizeof(state.indirect_args));
+        }
         translate::TranslatedDraw draw;
         std::string error;
         if (!translate::TranslateDraw(state, awaiting_packet, draw, error)) {
@@ -629,7 +643,9 @@ public:
         // N4c: and now and then a direct draw of a vertex + pixel shader pipeline.
         const bool direct_draw = awaiting_opcode == op::DrawIndex2 ||
                                  awaiting_opcode == op::DrawIndexOffset2 ||
-                                 awaiting_opcode == op::DrawIndexAuto;
+                                 awaiting_opcode == op::DrawIndexAuto ||
+                                 awaiting_opcode == op::DrawIndirect ||
+                                 awaiting_opcode == op::DrawIndexIndirect;
         if (executor && awaiting_draw && direct_draw && layer[Vertex] && !layer[Geometry] &&
             !layer[Hull] && !layer[Local] && !layer[Export] && ++draws_since_sample >= 997 &&
             Clock::now() - last_sample > std::chrono::milliseconds(50)) {
