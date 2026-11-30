@@ -385,7 +385,10 @@ u64 BufferCache::CollectDownloads(std::span<const std::pair<VAddr, u64>> windows
 }
 
 void BufferCache::UnmarkDownloaded(VAddr start, u64 size) {
-    if (readback_ranges.Empty() && !gpu_modified_ranges.Intersects(start, size)) {
+    // sotcport: nothing pending in the window (other readbacks in flight elsewhere are the
+    // common case): the whole window at once, not page by page (~0.1 ms per readback with the
+    // hot windows, 2026-11-30).
+    if (!readback_ranges.Intersects(start, size) && !gpu_modified_ranges.Intersects(start, size)) {
         memory_tracker->UnmarkRegionAsGpuModified(start, size, false);
         return;
     }
