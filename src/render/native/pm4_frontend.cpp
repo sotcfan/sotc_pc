@@ -1,0 +1,479 @@
+#include "render/native/pm4_frontend.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "common/log.h"
+#include "gpu/gpu.h"
+
+namespace render::native {
+
+namespace {
+
+// PM4 type-3 packet opcodes (AMD GCN command processor).
+namespace op {
+constexpr u32 ClearState = 0x12;
+constexpr u32 IndexBufferSize = 0x13;
+constexpr u32 DispatchDirect = 0x15;
+constexpr u32 DispatchIndirect = 0x16;
+constexpr u32 CondExec = 0x22;
+constexpr u32 DrawIndirect = 0x24;
+constexpr u32 DrawIndexIndirect = 0x25;
+constexpr u32 IndexBase = 0x26;
+constexpr u32 DrawIndex2 = 0x27;
+constexpr u32 IndexType = 0x2A;
+constexpr u32 DrawIndirectMulti = 0x2C;
+constexpr u32 DrawIndexAuto = 0x2D;
+constexpr u32 NumInstances = 0x2F;
+constexpr u32 DrawIndexMultiAuto = 0x30;
+constexpr u32 DrawIndexOffset2 = 0x35;
+constexpr u32 DrawIndexIndirectMulti = 0x38;
+constexpr u32 IndirectBuffer = 0x3F;
+constexpr u32 EventWrite = 0x46;
+constexpr u32 Rewind = 0x59;
+constexpr u32 SetConfigReg = 0x68;
+constexpr u32 SetContextReg = 0x69;
+constexpr u32 SetShReg = 0x76;
+constexpr u32 SetUconfigReg = 0x79;
+constexpr u32 DrawIndexIndirectCountMulti = 0x9D;
+} // namespace op
+
+constexpr u32 NumRegs = 0xD000;
+constexpr u32 ConfigBase = 0x2000;
+constexpr u32 ShBase = 0x2C00;
+constexpr u32 ContextBase = 0xA000;
+constexpr u32 UconfigBase = 0xC000;
+constexpr u32 ComputeShOffset = 0x200; // SET_SH_REG offset of COMPUTE_DISPATCH_INITIATOR
+constexpr u32 NumQueues = 65;          // the graphics queue and the Gnm compute vqids 1-64
+constexpr u32 EventSoVgtStreamoutFlush = 31;
+
+bool IsDraw(u32 opcode) {
+    switch (opcode) {
+    case op::DrawIndex2:
+    case op::DrawIndexOffset2:
+    case op::DrawIndexAuto:
+    case op::DrawIndirect:
+    case op::DrawIndexIndirect:
+    case op::DrawIndirectMulti:
+    case op::DrawIndexIndirectMulti:
+    case op::DrawIndexIndirectCountMulti:
+    case op::DrawIndexMultiAuto:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool IsDispatch(u32 opcode) {
+    return opcode == op::DispatchDirect || opcode == op::DispatchIndirect;
+}
+
+// The registers compared at a draw (ranges of the register file; ReadRegister's indices):
+// context registers, the graphics SH registers (programs and user data; COMPUTE_* live in the
+// queues' compute registers) and the VGT uconfig block, plus where draw packets leave values.
+struct Range {
+    u32 first, count;
+};
+constexpr std::array<Range, 3> DrawRanges{{
+    {ContextBase, 0x400},
+    {ShBase, ComputeShOffset},
+    {UconfigBase + 0x200, 0x100},
+}};
+
+// What the frontend expects the layer to run next on a queue (validation).
+struct Expected {
+    const u32* packet;
+    u32 opcode;
+    std::vector<u32> registers; // DrawRanges + the draw values, or the compute registers
+};
+
+class Frontend {
+public:
+    Frontend() : regs(NumRegs), defaults(NumRegs) {
+        gpu::ReadDefaultRegisters(defaults.data());
+        regs = defaults;
+        indices = gpu::GetDrawRegisterIndices();
+        compute.assign(NumQueues, std::vector<u32>(indices.compute_words, 0));
+        draw_values = {indices.index_base,     indices.index_base + 1, indices.draw_initiator,
+                       indices.max_index_size, indices.index_type,     indices.num_indices,
+                       indices.num_instances,  indices.strmout_cntl};
+        LOG_INFO("Native", "frontend on (shadow): {} compute registers per queue, draw values at "
+                           "{:#x} {:#x} {:#x} {:#x} {:#x} {:#x} {:#x}",
+                 indices.compute_words, indices.index_base, indices.draw_initiator,
+                 indices.max_index_size, indices.index_type, indices.num_indices,
+                 indices.num_instances, indices.strmout_cntl);
+    }
+
+    // A submission (the submitting thread).
+    void Submit(u32 queue, u32 vqid, const u32* dcb, u32 dcb_dwords) {
+        const auto start = std::chrono::steady_clock::now();
+        std::scoped_lock lock{mutex};
+        const u32 qid = queue == 0 ? 0 : vqid;
+        if (qid >= NumQueues) {
+            ++stats.bad_queue;
+            return;
+        }
+        Run(qid, dcb, dcb_dwords, 0);
+        ++stats.submits;
+        stats.decode_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                               std::chrono::steady_clock::now() - start)
+                               .count();
+        if (!validate) {
+            Report();
+        }
+    }
+
+    // A packet the layer is about to execute (the layer's command processor thread).
+    void OnLayerPacket(const u32* packet, u32 queue) {
+        if (queue == 1) {
+            return; // the constant engine
+        }
+        const u32 header = *packet;
+        if (header >> 30 != 3) {
+            return;
+        }
+        const u32 opcode = (header >> 8) & 0xFF;
+        const bool draw = IsDraw(opcode);
+        if (!draw && !IsDispatch(opcode)) {
+            return;
+        }
+        const u32 qid = gpu::CurrentQueue();
+        std::scoped_lock lock{mutex};
+        if (qid >= NumQueues) {
+            ++stats.bad_queue;
+            return;
+        }
+        auto& pending = expected[qid];
+        // The frontend's next draw or dispatch on this queue should be this packet; skip what
+        // the layer did not run (a packet the frontend ran and the layer skipped).
+        size_t at = 0;
+        while (at < pending.size() && at < 256 && pending[at].packet != packet) {
+            ++at;
+        }
+        if (at == pending.size() || at == 256) {
+            ++stats.layer_only;
+            Report();
+            return;
+        }
+        stats.frontend_only += at;
+        pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(at));
+        const Expected item = std::move(pending.front());
+        pending.pop_front();
+        Compare(item, draw);
+        Report();
+    }
+
+private:
+    // Reads one command buffer (and the indirect buffers it calls) as the layer's command
+    // processor does (AmdGpu::Liverpool::ProcessGraphics / ProcessCompute).
+    void Run(u32 qid, const u32* data, u32 dwords, u32 depth) {
+        if (depth > 4) {
+            ++stats.deep_ib;
+            return;
+        }
+        const u32* at = data;
+        const u32* const end = data + dwords;
+        while (at < end) {
+            const u32 header = *at;
+            const u32 type = header >> 30;
+            if (type == 2) { // padding
+                ++at;
+                continue;
+            }
+            if (type != 3) {
+                ++stats.bad_type;
+                return;
+            }
+            const u32 body_words = ((header >> 16) & 0x3FFF) + 1;
+            const u32 opcode = (header >> 8) & 0xFF;
+            const u32* body = at + 1;
+            ++stats.packets;
+            ++stats.opcodes[opcode];
+            const u32 payload = body_words - 1; // after a SET_*'s register offset
+            switch (opcode) {
+            case op::SetContextReg:
+                SetRegs(ContextBase + (body[0] & 0xFFFF), body + 1, payload);
+                break;
+            case op::SetConfigReg:
+                SetRegs(ConfigBase + (body[0] & 0xFFFF), body + 1, payload);
+                break;
+            case op::SetUconfigReg:
+                SetRegs(UconfigBase + (body[0] & 0xFFFF), body + 1, payload);
+                break;
+            case op::SetShReg: {
+                const u32 offset = body[0] & 0xFFFF;
+                if (offset >= ComputeShOffset &&
+                    offset <= ComputeShOffset + indices.compute_words) {
+                    // The queue's compute registers (the layer: mapped_queues[qid].cs_state).
+                    auto& cs = compute[qid];
+                    const u32 first = offset - ComputeShOffset;
+                    const u32 count = std::min<u32>(payload, cs.size() - std::min<u32>(first, cs.size()));
+                    std::memcpy(cs.data() + first, body + 1, count * sizeof(u32));
+                } else {
+                    SetRegs(ShBase + offset, body + 1, payload);
+                }
+                break;
+            }
+            case op::ClearState:
+                if (qid == 0) {
+                    regs = defaults;
+                }
+                break;
+            case op::IndexType:
+                regs[indices.index_type] = body[0];
+                break;
+            case op::IndexBase:
+                SetIndexBase(body[0], body[1]);
+                break;
+            case op::IndexBufferSize:
+                regs[indices.num_indices] = body[0];
+                break;
+            case op::NumInstances:
+                regs[indices.num_instances] = body[0];
+                break;
+            case op::EventWrite:
+                if (qid == 0 && (body[0] & 0x3F) == EventSoVgtStreamoutFlush) {
+                    regs[indices.strmout_cntl] |= 1; // offset_update_done
+                }
+                break;
+            case op::IndirectBuffer: {
+                const u64 address = u64{body[0]} | (u64{body[1] & 0xFFFF} << 32);
+                const u32 size = body[2] & 0xFFFFF;
+                ++stats.indirect_buffers;
+                Run(qid, reinterpret_cast<const u32*>(address), size, depth + 1);
+                break;
+            }
+            case op::CondExec: {
+                // Read now, at submission; the layer reads it when it gets there. Counted: a
+                // condition written after the submission is not seen here.
+                ++stats.cond_execs;
+                const u64 address =
+                    (u64{body[0] >> 2} << 2) | (u64{body[1] & 0xFFFF} << 32);
+                if (*reinterpret_cast<const bool*>(address) == false) {
+                    ++stats.cond_skips;
+                    at += body_words + 1 + (body[2] & 0x3FFF);
+                    continue;
+                }
+                break;
+            }
+            case op::Rewind:
+                ++stats.rewinds; // the layer waits for the packet to become valid
+                break;
+            case op::DispatchDirect:
+                Expect(qid, at, opcode, false);
+                if (compute[qid].size() >= 4) {
+                    compute[qid][0] = body[3]; // dispatch_initiator
+                    compute[qid][1] = body[0]; // dim_x
+                    compute[qid][2] = body[1];
+                    compute[qid][3] = body[2];
+                }
+                break;
+            case op::DispatchIndirect:
+                Expect(qid, at, opcode, false);
+                break;
+            case op::DrawIndex2:
+                Expect(qid, at, opcode, true);
+                regs[indices.max_index_size] = body[0];
+                SetIndexBase(body[1], body[2]);
+                regs[indices.num_indices] = body[3];
+                regs[indices.draw_initiator] = body[4];
+                break;
+            case op::DrawIndexOffset2:
+                Expect(qid, at, opcode, true);
+                regs[indices.max_index_size] = body[0];
+                regs[indices.num_indices] = body[2];
+                regs[indices.draw_initiator] = body[3];
+                break;
+            case op::DrawIndexAuto:
+                Expect(qid, at, opcode, true);
+                regs[indices.num_indices] = body[0];
+                regs[indices.draw_initiator] = body[1];
+                break;
+            default:
+                if (IsDraw(opcode)) {
+                    Expect(qid, at, opcode, true);
+                }
+                break;
+            }
+            at += body_words + 1;
+        }
+    }
+
+    void SetRegs(u32 first, const u32* values, u32 count) {
+        if (first >= NumRegs) {
+            ++stats.bad_register;
+            return;
+        }
+        count = std::min(count, NumRegs - first);
+        std::memcpy(regs.data() + first, values, count * sizeof(u32));
+    }
+
+    // The layer keeps the index buffer base as {base_addr_hi : 8, base_addr_lo} (two words).
+    void SetIndexBase(u32 lo, u32 hi) {
+        u32& hi_word = regs[indices.index_base];
+        hi_word = (hi_word & ~0xFFu) | (hi & 0xFF);
+        regs[indices.index_base + 1] = lo;
+    }
+
+    // Records the registers a draw or dispatch sees, for the comparison with the layer.
+    void Expect(u32 qid, const u32* packet, u32 opcode, bool draw) {
+        if (!validate) {
+            ++(draw ? stats.draws : stats.dispatches);
+            return;
+        }
+        Expected item{packet, opcode, {}};
+        if (draw) {
+            item.registers.reserve(0x700);
+            for (const auto& range : DrawRanges) {
+                item.registers.insert(item.registers.end(), regs.begin() + range.first,
+                                      regs.begin() + range.first + range.count);
+            }
+            for (const u32 index : draw_values) {
+                item.registers.push_back(regs[index]);
+            }
+            ++stats.draws;
+        } else {
+            item.registers = compute[qid];
+            ++stats.dispatches;
+        }
+        auto& pending = expected[qid];
+        pending.push_back(std::move(item));
+        if (pending.size() > 200000) { // the layer stopped consuming: keep memory bounded
+            pending.pop_front();
+            ++stats.dropped;
+        }
+    }
+
+    void Compare(const Expected& item, bool draw) {
+        bool same = true;
+        auto note = [&](u32 index, u32 mine, u32 layer) {
+            same = false;
+            auto& diff = stats.differences[index];
+            if (diff.count++ == 0) {
+                diff.mine = mine;
+                diff.layer = layer;
+                diff.opcode = item.opcode;
+            }
+        };
+        if (draw) {
+            const u32* layer = gpu::RegisterFile();
+            size_t at = 0;
+            for (const auto& range : DrawRanges) {
+                for (u32 i = 0; i < range.count; ++i, ++at) {
+                    const u32 index = range.first + i;
+                    if (item.registers[at] != layer[index]) {
+                        note(index, item.registers[at], layer[index]);
+                    }
+                }
+            }
+            for (const u32 index : draw_values) {
+                if (item.registers[at] != layer[index]) {
+                    note(index, item.registers[at], layer[index]);
+                }
+                ++at;
+            }
+            ++(same ? stats.draws_same : stats.draws_different);
+        } else {
+            for (u32 i = 0; i < item.registers.size(); ++i) {
+                const u32 index = ShBase + ComputeShOffset + i;
+                const u32 layer = gpu::ReadComputeRegister(index);
+                if (item.registers[i] != layer) {
+                    note(index, item.registers[i], layer);
+                }
+            }
+            ++(same ? stats.dispatches_same : stats.dispatches_different);
+        }
+    }
+
+    void Report() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - stats.last_report < std::chrono::seconds(5)) {
+            return;
+        }
+        const double seconds = std::chrono::duration<double>(now - stats.last_report).count();
+        stats.last_report = now;
+        LOG_INFO("Native",
+                 "frontend: {} submits, {} packets, decode {:.2f} ms/s; draws {} (layer: {} same, "
+                 "{} different), dispatches {} ({} same, {} different); frontend only {}, layer "
+                 "only {}; ib {}, cond_exec {} ({} skipped), rewind {}, dropped {}, bad {}/{}/{}",
+                 stats.submits, stats.packets, stats.decode_ns / 1e6 / seconds, stats.draws,
+                 stats.draws_same, stats.draws_different, stats.dispatches, stats.dispatches_same,
+                 stats.dispatches_different, stats.frontend_only, stats.layer_only,
+                 stats.indirect_buffers, stats.cond_execs, stats.cond_skips, stats.rewinds,
+                 stats.dropped, stats.bad_type, stats.bad_queue, stats.bad_register);
+        // The registers that differed most since the last report.
+        std::vector<std::pair<u32, Difference>> top(stats.differences.begin(),
+                                                    stats.differences.end());
+        std::ranges::sort(top, [](const auto& a, const auto& b) { return a.second.count > b.second.count; });
+        for (size_t i = 0; i < top.size() && i < 12; ++i) {
+            const auto& [index, diff] = top[i];
+            LOG_INFO("Native", "frontend:   register {:#06x}: {} different (first at opcode {:#x}: "
+                               "frontend {:#010x}, layer {:#010x})",
+                     index, diff.count, diff.opcode, diff.mine, diff.layer);
+        }
+        stats = Stats{};
+        stats.last_report = now;
+    }
+
+    struct Difference {
+        u64 count = 0;
+        u32 mine = 0, layer = 0, opcode = 0;
+    };
+    struct Stats {
+        u64 submits = 0, packets = 0, decode_ns = 0;
+        u64 draws = 0, dispatches = 0, draws_same = 0, draws_different = 0;
+        u64 dispatches_same = 0, dispatches_different = 0;
+        u64 frontend_only = 0, layer_only = 0, dropped = 0;
+        u64 indirect_buffers = 0, cond_execs = 0, cond_skips = 0, rewinds = 0, deep_ib = 0;
+        u64 bad_type = 0, bad_queue = 0, bad_register = 0;
+        std::array<u64, 256> opcodes{};
+        std::map<u32, Difference> differences;
+        std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
+    };
+
+public:
+    bool validate = true; // SOTC_NATIVE=shadow (else decode only: SOTC_NATIVE=frontend)
+
+private:
+    std::mutex mutex;
+    std::vector<u32> regs;                 // the graphics register file
+    std::vector<u32> defaults;             // as CLEAR_STATE leaves it
+    std::vector<std::vector<u32>> compute; // per queue: COMPUTE_* from 0x2E00
+    gpu::DrawRegisterIndices indices{};
+    std::array<u32, 8> draw_values{};
+    std::array<std::deque<Expected>, NumQueues> expected;
+    Stats stats;
+};
+
+Frontend* g_frontend = nullptr;
+
+} // namespace
+
+void InstallFrontend() {
+    // SOTC_NATIVE=shadow: decode and compare with the layer; SOTC_NATIVE=frontend: decode only
+    // (its cost, reported from the submitting threads).
+    const char* mode = std::getenv("SOTC_NATIVE");
+    const std::string name = mode ? mode : "";
+    if (name != "shadow" && name != "frontend") {
+        return;
+    }
+    g_frontend = new Frontend{};
+    g_frontend->validate = name == "shadow";
+    gpu::SetSubmitObserver([](u32 queue, u32 vqid, const u32* dcb, u32 dcb_dwords, const u32*,
+                              u32) { g_frontend->Submit(queue, vqid, dcb, dcb_dwords); });
+    if (g_frontend->validate) {
+        gpu::SetPacketObserver([](const u32* packet, u32, u32 queue) {
+            g_frontend->OnLayerPacket(packet, queue);
+        });
+    }
+}
+
+} // namespace render::native

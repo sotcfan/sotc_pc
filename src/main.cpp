@@ -16,6 +16,7 @@
 #include "common/platform.h"
 #include "common/log.h"
 #include "diag/gnm_recorder.h"
+#include "render/native/pm4_frontend.h"
 #include "diag/gnm_trace.h"
 #include "diag/resource_dump.h"
 #include "diag/camera_probe.h"
@@ -199,6 +200,7 @@ int main(int argc, char** argv) {
         diag::InstallCopyWatch();    // SOTC_WATCH_COPIES
         diag::InstallPacketStats();  // SOTC_PACKET_STATS
         diag::InstallMemoryTypes();  // SOTC_MEMORY_TYPES
+        render::native::InstallFrontend(); // SOTC_NATIVE=shadow (the native renderer's frontend)
         input::InstallGameHooks();   // split actions (src/input/game_hooks.cpp)
         game::InstallFrameStep();    // the step of time per frame and the physics
         game::InstallRenderResolution(game_args); // the resolution the game renders at

@@ -21,6 +21,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <memory>
+#include <cstddef>
 #include <tuple>
 #include <mutex>
 #include <string>
@@ -1090,6 +1092,47 @@ void SetPacketObserver(PacketObserver observer) {
         observer ? [](const u32* packet, u32 dwords, AmdGpu::PacketQueue queue) {
             g_packet_observer(packet, dwords, static_cast<u32>(queue));
         } : nullptr;
+}
+
+namespace {
+SubmitObserver g_submit_observer = nullptr;
+} // namespace
+
+void SetSubmitObserver(SubmitObserver observer) {
+    g_submit_observer = observer;
+    AmdGpu::g_submit_observer =
+        observer ? [](AmdGpu::PacketQueue queue, u32 vqid, const u32* dcb, u32 dcb_dwords,
+                      const u32* ccb, u32 ccb_dwords) {
+            g_submit_observer(static_cast<u32>(queue), vqid, dcb, dcb_dwords, ccb, ccb_dwords);
+        } : nullptr;
+}
+
+void ReadDefaultRegisters(std::uint32_t* out) {
+    auto regs = std::make_unique<AmdGpu::Regs>();
+    regs->SetDefaults();
+    std::memcpy(out, regs->reg_array.data(), sizeof(regs->reg_array));
+}
+
+DrawRegisterIndices GetDrawRegisterIndices() {
+    using AmdGpu::Regs;
+    return {
+        .index_base = offsetof(Regs, index_base_address) / 4,
+        .draw_initiator = offsetof(Regs, draw_initiator) / 4,
+        .max_index_size = offsetof(Regs, max_index_size) / 4,
+        .index_type = offsetof(Regs, index_buffer_type) / 4,
+        .num_indices = offsetof(Regs, num_indices) / 4,
+        .num_instances = offsetof(Regs, num_instances) / 4,
+        .strmout_cntl = offsetof(Regs, cp_strmout_cntl) / 4,
+        .compute_words = sizeof(AmdGpu::ComputeProgram) / 4,
+    };
+}
+
+const std::uint32_t* RegisterFile() {
+    return liverpool->regs.reg_array.data();
+}
+
+std::uint32_t CurrentQueue() {
+    return static_cast<std::uint32_t>(liverpool->CurrentQueue());
 }
 
 std::uint32_t ReadRegister(std::uint32_t index) {

@@ -45,6 +45,29 @@ using PacketObserver = void (*)(const std::uint32_t* packet, std::uint32_t dword
                                 std::uint32_t queue);
 void SetPacketObserver(PacketObserver observer);
 
+// The native renderer (src/render/native): `observer` gets every submission on the submitting
+// thread, before the GPU layer's command processor: queue 0 graphics (`dcb` and the constant
+// engine's `ccb`), queue 2 compute (`dcb` only; `vqid` the Gnm virtual queue id). Set before the
+// game starts.
+using SubmitObserver = void (*)(std::uint32_t queue, std::uint32_t vqid,
+                                const std::uint32_t* dcb, std::uint32_t dcb_dwords,
+                                const std::uint32_t* ccb, std::uint32_t ccb_dwords);
+void SetSubmitObserver(SubmitObserver observer);
+// The register file as CLEAR_STATE leaves it in the GPU layer (0xD000 dwords, ReadRegister's
+// indices).
+void ReadDefaultRegisters(std::uint32_t* out);
+// Where the GPU layer keeps the values draw packets set (indices into the register file).
+struct DrawRegisterIndices {
+    std::uint32_t index_base, draw_initiator, max_index_size, index_type, num_indices,
+        num_instances, strmout_cntl;
+    std::uint32_t compute_words; // the compute registers of a queue (from 0x2E00)
+};
+DrawRegisterIndices GetDrawRegisterIndices();
+// The GPU layer's register file itself (0xD000 dwords), for comparisons from the packet
+// observer; and the queue whose commands are running (0 graphics, else the Gnm vqid).
+const std::uint32_t* RegisterFile();
+std::uint32_t CurrentQueue();
+
 // Diagnostics: a register of the GPU layer's register file (shadPS4's reg_array index: context
 // registers at 0xA000 + offset, SH at 0x2C00, uconfig at 0xC000) as it is right now. Only
 // meaningful on the GPU thread, from inside a packet observer.

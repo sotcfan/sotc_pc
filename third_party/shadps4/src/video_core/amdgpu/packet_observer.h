@@ -15,4 +15,11 @@ enum class PacketQueue : u32 { Graphics, Constant, Compute };
 using PacketObserver = void (*)(const u32* packet, u32 dwords, PacketQueue queue);
 inline PacketObserver g_packet_observer = nullptr;
 
+// sotcport: called for every submission on the submitting thread, before the command processor
+// gets it: the graphics queue (`dcb` + the constant engine's `ccb`, vqid 0) or a compute queue
+// (`dcb` only, the Gnm virtual queue id). The native renderer's frontend (src/render/native).
+using SubmitObserver = void (*)(PacketQueue queue, u32 vqid, const u32* dcb, u32 dcb_dwords,
+                                const u32* ccb, u32 ccb_dwords);
+inline SubmitObserver g_submit_observer = nullptr;
+
 } // namespace AmdGpu

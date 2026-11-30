@@ -1659,6 +1659,10 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
     }
 
+    if (g_submit_observer) [[unlikely]] { // sotcport: the native renderer (SOTC_NATIVE)
+        g_submit_observer(PacketQueue::Graphics, 0, dcb.data(), static_cast<u32>(dcb.size()),
+                          ccb.data(), static_cast<u32>(ccb.size()));
+    }
     // sotcport (SOTC_ASYNC_WRITE_TRACKING): the game wrote this submission's data before
     // submitting it; the command processor waits for the scan that follows this point.
     const u64 tracked_epoch = rasterizer ? rasterizer->NoteSubmit() : 0;
@@ -1679,6 +1683,10 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
     diag::NoteMemoryAccess(diag::MemAccess::ComputeCommands, reinterpret_cast<u64>(acb.data()),
                            acb.size_bytes()); // sotcport (SOTC_MEMORY_TYPES)
 
+    if (g_submit_observer) [[unlikely]] { // sotcport: the native renderer (SOTC_NATIVE)
+        g_submit_observer(PacketQueue::Compute, gnm_vqid, acb.data(),
+                          static_cast<u32>(acb.size()), nullptr, 0);
+    }
     const auto vqid = gnm_vqid - 1;
     const u64 tracked_epoch = rasterizer ? rasterizer->NoteSubmit() : 0; // sotcport: see SubmitGfx
     const auto& task = ProcessCompute(acb, vqid, tracked_epoch);
