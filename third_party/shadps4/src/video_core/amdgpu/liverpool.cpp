@@ -538,7 +538,8 @@ Liverpool::Task Liverpool::ProcessCeUpdate(std::span<const u32> ccb) {
     FIBER_EXIT;
 }
 
-Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb) {
+Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
+                                           u64 tracked_epoch) {
     FIBER_ENTER(dcb_task_name);
     // sotcport: the command buffer being read (fences that patch it are signalled at once).
     const auto cmd_begin = reinterpret_cast<VAddr>(dcb.data());
@@ -549,7 +550,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
         rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommandsPending);
     }
     if (rasterizer) {
-        rasterizer->BeginCommandBuffer(); // sotcport: SOTC_BATCH_SYNC
+        rasterizer->BeginCommandBuffer(tracked_epoch); // sotcport: SOTC_BATCH_SYNC
     }
 
     cblock.Reset();
@@ -1290,7 +1291,7 @@ Liverpool::Task Liverpool::ProcessGraphics(std::span<const u32> dcb, std::span<c
 }
 
 template <bool is_indirect>
-Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
+Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid, u64 tracked_epoch) {
     FIBER_ENTER(acb_task_name[vqid]);
     auto& queue = asc_queues[{vqid}];
 
@@ -1307,7 +1308,7 @@ Liverpool::Task Liverpool::ProcessCompute(std::span<const u32> acb, u32 vqid) {
         rasterizer->DrainDrawPipe(Vulkan::DrawPipe::ReasonCommandsPending);
     }
     if (rasterizer) {
-        rasterizer->BeginCommandBuffer(); // sotcport: SOTC_BATCH_SYNC
+        rasterizer->BeginCommandBuffer(tracked_epoch); // sotcport: SOTC_BATCH_SYNC
     }
     while (!acb.empty()) {
         ProcessCommands();
@@ -1656,7 +1657,10 @@ void Liverpool::SubmitGfx(std::span<const u32> dcb, std::span<const u32> ccb) {
         std::tie(dcb, ccb) = CopyCmdBuffers(dcb, ccb);
     }
 
-    auto task = ProcessGraphics(dcb, ccb);
+    // sotcport (SOTC_ASYNC_WRITE_TRACKING): the game wrote this submission's data before
+    // submitting it; the command processor waits for the scan that follows this point.
+    const u64 tracked_epoch = rasterizer ? rasterizer->NoteSubmit() : 0;
+    auto task = ProcessGraphics(dcb, ccb, tracked_epoch);
     {
         std::scoped_lock lock{queue.m_access};
         queue.submits.emplace(task.handle);
@@ -1674,7 +1678,8 @@ void Liverpool::SubmitAsc(u32 gnm_vqid, std::span<const u32> acb) {
                            acb.size_bytes()); // sotcport (SOTC_MEMORY_TYPES)
 
     const auto vqid = gnm_vqid - 1;
-    const auto& task = ProcessCompute(acb, vqid);
+    const u64 tracked_epoch = rasterizer ? rasterizer->NoteSubmit() : 0; // sotcport: see SubmitGfx
+    const auto& task = ProcessCompute(acb, vqid, tracked_epoch);
     {
         std::scoped_lock lock{queue.m_access};
         queue.submits.emplace(task.handle);

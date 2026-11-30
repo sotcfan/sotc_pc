@@ -36,6 +36,21 @@ public:
         });
     }
 
+    /// sotcport: whether every page of a region is GPU-modified (and so read-protected: the CPU
+    /// cannot have written any of it unnoticed).
+    bool IsRegionFullyGpuModified(VAddr cpu_addr, u64 size) noexcept {
+        bool full = true;
+        IteratePages(cpu_addr, size, [&full](RegionManager* manager, u64 offset, u64 size) {
+            full &= manager->template IsRegionFullyModified<Type::GPU>(offset, size);
+        });
+        return full;
+    }
+
+    /// sotcport (SOTC_ASYNC_WRITE_TRACKING): see PageManager::SyncWrites.
+    void SyncWrites(VAddr cpu_addr, u64 size) {
+        tracker->SyncWrites(cpu_addr, size);
+    }
+
     /// Returns true if a region has been modified from the CPU
     bool IsRegionCpuModified(VAddr cpu_addr, u64 size) noexcept {
         return IteratePages(cpu_addr, size, [](RegionManager* manager, u64 offset, u64 size) {

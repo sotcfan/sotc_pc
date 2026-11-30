@@ -249,7 +249,15 @@ private:
 public:
     /// sotcport: the command processor starts reading a command buffer (BufferCache::
     /// SynchronizeCpuWrites, SOTC_BATCH_SYNC): runs in stage B's order.
-    void BeginCommandBuffer();
+    /// `tracked_epoch`: see PageManager::NoteSubmit (0: nothing to wait for).
+    void BeginCommandBuffer(u64 tracked_epoch = 0);
+    /// sotcport (SOTC_ASYNC_WRITE_TRACKING): see PageManager::NoteSubmit. Game threads.
+    u64 NoteSubmit() {
+        return page_manager.NoteSubmit();
+    }
+    std::string AsyncTrackingReport(double seconds) {
+        return page_manager.AsyncTrackingReport(seconds);
+    }
 private:
     void NotePendingWrite(VAddr address, u64 size);
     struct PendingFence {

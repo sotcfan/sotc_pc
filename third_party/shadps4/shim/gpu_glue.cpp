@@ -845,6 +845,10 @@ void Report() {
              g_walker_patches.exchange(0) / seconds, g_shadow_copies.exchange(0) / seconds,
              g_shadow_bytes.exchange(0) / 1024.0 / seconds);
     // VRAM: when it fills, the driver moves memory to system RAM and the GPU slows down a lot.
+    if (Core::g_rasterizer) { // sotcport: SOTC_ASYNC_WRITE_TRACKING
+        LOG_INFO(Render, "PERF async write tracking: {}",
+                 Core::g_rasterizer->AsyncTrackingReport(seconds));
+    }
     LOG_INFO(Render, "PERF VRAM: {} MB used; texture GC pressured at {} MB, critical at {} MB",
              g_vram_used.load() >> 20, g_vram_pressure.load() >> 20, g_vram_critical.load() >> 20);
     // Threaded recording: CommandBuffer() calls that had to wait for the recording thread

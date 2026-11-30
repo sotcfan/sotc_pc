@@ -233,10 +233,13 @@ private:
 
     using CmdBuffer = std::pair<std::span<const u32>, std::span<const u32>>;
     CmdBuffer CopyCmdBuffers(std::span<const u32> dcb, std::span<const u32> ccb);
-    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb);
+    /// sotcport: `tracked_epoch`: PageManager::NoteSubmit's epoch for a submission (0 for
+    /// indirect buffers, read after their parent).
+    Task ProcessGraphics(std::span<const u32> dcb, std::span<const u32> ccb,
+                         u64 tracked_epoch = 0);
     Task ProcessCeUpdate(std::span<const u32> ccb);
     template <bool is_indirect = false>
-    Task ProcessCompute(std::span<const u32> acb, u32 vqid);
+    Task ProcessCompute(std::span<const u32> acb, u32 vqid, u64 tracked_epoch = 0);
 
     void ProcessCommands();
     void Process(std::stop_token stoken);

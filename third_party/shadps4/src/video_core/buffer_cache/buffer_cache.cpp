@@ -58,6 +58,7 @@ BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& s
       staging_pool{runtime_.GetStagingPool()}, liverpool{liverpool_},
       memory{Core::Memory::Instance()}, texture_cache{texture_cache_},
       memory_tracker{std::make_unique<MemoryTracker>(tracker)},
+      async_tracking{tracker.AsyncTracking()}, tracker_page_manager{&tracker},
       stream_buffer{instance, scheduler, MemoryType::Stream, STREAM_BUFFER_SIZE},
       gds_buffer{instance, 0, GDS_BUFFER_SIZE, MemoryType::Stream, "GDS Buffer"},
       memory_semaphore{instance} {
@@ -513,6 +514,15 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     // readback completing in between (CompleteReadback) only clears the state of pages with no
     // exact range pending, so it cannot clear this write's mark.
     if (is_written && !shadowed) {
+        // sotcport (SOTC_ASYNC_WRITE_TRACKING): CPU writes reach the tracking at the scans that
+        // follow the game's submissions, not at once. One made after the submission of this
+        // work, to memory a shader of it is about to write, would have been uploaded first with
+        // faults (and kept where the shader does not write); here it would be overwritten by the
+        // next download. So the range is asked about now, unless every page of it is GPU-written
+        // already (read-protected: the CPU cannot have written it since).
+        if (async_tracking && !memory_tracker->IsRegionFullyGpuModified(device_addr, size)) {
+            memory_tracker->SyncWrites(device_addr, size);
+        }
         // sotcport: the same storage buffers are bound for writing draw after draw; the interval
         // set insert (allocation, merging) is skipped when the range is already there.
         // sotcport: and the lock and the search are skipped for a range this thread found or
@@ -689,6 +699,101 @@ void BufferCache::SynchronizeCpuWrites() {
         });
     });
     t_defer_upload = false;
+    VerifyBuffers();
+}
+
+void BufferCache::VerifyBuffers() {
+    static const u32 interval = [] {
+        const char* env = std::getenv("SOTC_VERIFY_BUFFERS");
+        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
+    }();
+    static u32 calls = 0;
+    if (!interval || ++calls % interval != 0) {
+        return;
+    }
+    static std::vector<VAddr> granules;
+    static u64 rng = 0x9E3779B97F4A7C15ull;
+    static u64 checked = 0, differing = 0, stale = 0;
+    const auto next = [] {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        return rng;
+    };
+    tracker_page_manager->WrittenGranules(granules);
+    if (granules.empty()) {
+        return;
+    }
+    // Clean pages (neither CPU- nor GPU-modified) that are resident: the GPU's copy must be
+    // what guest memory holds.
+    constexpr u64 Page = 4096;
+    constexpr u32 MaxPages = 64;
+    std::vector<VAddr> pages;
+    for (u32 tries = 0; tries < MaxPages * 8 && pages.size() < MaxPages; ++tries) {
+        const VAddr page = granules[next() % granules.size()] + (next() % 512) * Page;
+        if (!memory->IsValidGpuMapping(page, Page) || IsRegionCpuModified(page, Page) ||
+            IsRegionGpuModified(page, Page) ||
+            std::ranges::find(pages, page) != pages.end()) {
+            continue;
+        }
+        const u64 block = page >> block_shift;
+        const Buffer* arena = address_space[block >> blocks_per_arena_page_shift];
+        bool resident = arena != nullptr;
+        if (resident) {
+            resident_ranges.ForEachGap(block, block + 1, [&](u64, u64) { resident = false; });
+        }
+        if (resident) {
+            pages.push_back(page);
+        }
+    }
+    if (pages.empty()) {
+        return;
+    }
+    const auto download = staging_pool.Request(pages.size() * Page, MemoryType::HostCached);
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const Buffer* arena = address_space[(pages[i] >> block_shift) >> blocks_per_arena_page_shift];
+        const vk::BufferCopy copy{
+            .srcOffset = pages[i] - arena->cpu_addr,
+            .dstOffset = download.offset + i * Page,
+            .size = Page,
+        };
+        runtime.CopyBuffer(arena, download.buffer, std::span{&copy, 1});
+    }
+    scheduler.Finish();
+    download.buffer->Invalidate(download.offset, download.size);
+    std::array<u8, Page> guest;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        const VAddr page = pages[i];
+        memory->CopySparseMemory(page, guest.data(), Page);
+        RewindShadowWrites(page, guest.data(), Page);
+        ++checked;
+        const u8* gpu = download.mapped + i * Page;
+        if (std::memcmp(gpu, guest.data(), Page) == 0) {
+            continue;
+        }
+        ++differing;
+        // A write since the sync (the game keeps writing) is not stale: known now, or found by
+        // asking for the page now.
+        if (async_tracking) {
+            memory_tracker->SyncWrites(page, Page);
+        }
+        if (IsRegionCpuModified(page, Page) || IsRegionGpuModified(page, Page)) {
+            continue;
+        }
+        ++stale;
+        u32 first = 0;
+        while (first < Page && gpu[first] == guest[first]) {
+            ++first;
+        }
+        LOG_WARNING(Render, "stale buffer page {:#x}: GPU copy differs from guest memory at "
+                            "+{:#x} ({:02x} vs {:02x}) with no CPU write known ({} stale of {} "
+                            "checked, {} differing)",
+                    page, first, gpu[first], guest[first], stale, checked, differing);
+    }
+    if (calls % (interval * 50) == 0) {
+        LOG_INFO(Render, "buffer verification: {} pages checked, {} differed, {} stale", checked,
+                 differing, stale);
+    }
 }
 
 const Buffer* BufferCache::GetArena(u64 first_block, u64 last_block) {

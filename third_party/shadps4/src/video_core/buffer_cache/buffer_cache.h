@@ -148,6 +148,12 @@ public:
         return gpu_modified_ranges.Intersects(addr, size) || readback_ranges.Intersects(addr, size);
     }
 
+    /// sotcport (SOTC_VERIFY_BUFFERS=<n>, diagnostics): every n-th batch sync, compares the
+    /// GPU's copy of up to 64 clean resident pages in memory the CPU writes with guest memory
+    /// (waits for the GPU); logs the pages that differ with no CPU write known since (stale
+    /// buffer data: a write the tracking missed).
+    void VerifyBuffers();
+
     /// Synchronizes all buffers needed for DMA.
     void SynchronizeDmaBuffers();
 
@@ -304,6 +310,8 @@ private:
     Core::MemoryManager* memory;
     TextureCache& texture_cache;
     std::unique_ptr<MemoryTracker> memory_tracker;
+    bool async_tracking = false; ///< sotcport: PageManager::AsyncTracking
+    PageManager* tracker_page_manager = nullptr; ///< sotcport (SOTC_VERIFY_BUFFERS)
 
     StreamBuffer stream_buffer;
     Buffer gds_buffer;

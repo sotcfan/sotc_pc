@@ -2145,15 +2145,24 @@ void Rasterizer::Finish() {
     scheduler.Finish();
 }
 
-void Rasterizer::BeginCommandBuffer() {
+void Rasterizer::BeginCommandBuffer(u64 tracked_epoch) {
     if (!VideoCore::BufferCache::BatchSync()) {
         return;
     }
+    // sotcport (SOTC_ASYNC_WRITE_TRACKING): the CPU writes made before the submission are
+    // marked first (PageManager::WaitTracked; nothing to wait for with tracking by faults).
     if (draw_pipe && OnStageA()) {
-        PostTask([](Rasterizer& self, const u8*) { self.buffer_cache.SynchronizeCpuWrites(); },
-                 nullptr, 0);
+        PostTask(
+            [](Rasterizer& self, const u8* payload) {
+                u64 epoch;
+                std::memcpy(&epoch, payload, sizeof(epoch));
+                self.page_manager.WaitTracked(epoch);
+                self.buffer_cache.SynchronizeCpuWrites();
+            },
+            &tracked_epoch, sizeof(tracked_epoch));
         return;
     }
+    page_manager.WaitTracked(tracked_epoch);
     buffer_cache.SynchronizeCpuWrites();
 }
 

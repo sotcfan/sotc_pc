@@ -5,6 +5,10 @@
 
 #include <cstddef>
 #include <memory>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
 #include "common/alignment.h"
 #include "common/types.h"
 #include "video_core/buffer_cache/region_definitions.h"
@@ -45,6 +49,24 @@ public:
     void UpdatePageWatchersForRegion(VAddr base_addr, const Bounds& bounds,
                                      const RegionBits& write_mask, const RegionBits& read_mask,
                                      PageOp write_op, PageOp read_op) const;
+
+    /// sotcport (SOTC_ASYNC_WRITE_TRACKING, see SignalImpl in the .cpp): the game submitted
+    /// command buffers; returns the epoch to wait for before reading their data (0: nothing to
+    /// wait for, tracking by faults).
+    u64 NoteSubmit();
+    /// Waits until the CPU writes made before the submission of `epoch` are known (marked as
+    /// CPU-modified, as a write fault would have done).
+    void WaitTracked(u64 epoch);
+    /// Whether CPU writes are tracked asynchronously (then known only after WaitTracked or
+    /// SyncWrites).
+    [[nodiscard]] bool AsyncTracking() const;
+    /// Makes the CPU writes to [addr, +size) known now (marked as a fault would have done).
+    void SyncWrites(VAddr addr, u64 size);
+    /// sotcport (SOTC_VERIFY_BUFFERS): the 2 MiB granules the CPU has written to (found by
+    /// write faults or scans), as addresses.
+    void WrittenGranules(std::vector<VAddr>& out) const;
+    /// Statistics for the SOTC_PERF report.
+    std::string AsyncTrackingReport(double seconds);
 
     /// Returns page aligned address.
     static constexpr VAddr GetPageAddr(VAddr addr) {
