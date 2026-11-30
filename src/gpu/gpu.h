@@ -61,12 +61,19 @@ struct DrawRegisterIndices {
     std::uint32_t index_base, draw_initiator, max_index_size, index_type, num_indices,
         num_instances, strmout_cntl;
     std::uint32_t compute_words; // the compute registers of a queue (from 0x2E00)
+    std::uint32_t stage_enable;  // VGT_SHADER_STAGES_EN
+    std::uint32_t programs[6];   // SPI_SHADER_PGM_LO of PS, VS, GS, ES, HS, LS (by HwStage)
 };
 DrawRegisterIndices GetDrawRegisterIndices();
 // The GPU layer's register file itself (0xD000 dwords), for comparisons from the packet
 // observer; and the queue whose commands are running (0 graphics, else the Gnm vqid).
 const std::uint32_t* RegisterFile();
 std::uint32_t CurrentQueue();
+// Validation of the native renderer: `observer` gets the program hashes (the OrbShdr footer's)
+// of the pipeline the GPU layer chose for the draw or dispatch its packet observer saw last, by
+// hardware stage (fragment, vertex, geometry, export, hull, local, compute; 0 = not used).
+using PipelineObserver = void (*)(const std::uint64_t* program_hashes);
+void SetPipelineObserver(PipelineObserver observer);
 
 // Diagnostics: a register of the GPU layer's register file (shadPS4's reg_array index: context
 // registers at 0xA000 + offset, SH at 0x2C00, uconfig at 0xC000) as it is right now. Only

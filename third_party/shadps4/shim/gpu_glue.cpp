@@ -1124,7 +1124,15 @@ DrawRegisterIndices GetDrawRegisterIndices() {
         .num_instances = offsetof(Regs, num_instances) / 4,
         .strmout_cntl = offsetof(Regs, cp_strmout_cntl) / 4,
         .compute_words = sizeof(AmdGpu::ComputeProgram) / 4,
+        .stage_enable = offsetof(Regs, stage_enable) / 4,
+        .programs = {offsetof(Regs, ps_program) / 4, offsetof(Regs, vs_program) / 4,
+                     offsetof(Regs, gs_program) / 4, offsetof(Regs, es_program) / 4,
+                     offsetof(Regs, hs_program) / 4, offsetof(Regs, ls_program) / 4},
     };
+}
+
+void SetPipelineObserver(PipelineObserver observer) {
+    AmdGpu::g_pipeline_observer = reinterpret_cast<AmdGpu::PipelineObserver>(observer);
 }
 
 const std::uint32_t* RegisterFile() {

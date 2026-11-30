@@ -16,6 +16,7 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/amdgpu/packet_observer.h"
 #include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
 #include "video_core/renderer_vulkan/vk_draw_lanes.h"
@@ -1566,6 +1567,15 @@ void Rasterizer::RewindShadowWrites(VAddr address, u8* data, u64 size) {
 
 void Rasterizer::PostPacket(PacketKind kind, const Pipeline* pipeline, bool is_indexed,
                             u32 index_offset, const IndirectDraw* indirect) {
+    if (AmdGpu::g_pipeline_observer) [[unlikely]] { // sotcport: the native renderer (validation)
+        std::array<u64, 7> hashes{};
+        for (const Shader::Info* info : pipeline->GetStages()) {
+            if (info) {
+                hashes[static_cast<u32>(info->hw_stage)] = info->pgm_hash;
+            }
+        }
+        AmdGpu::g_pipeline_observer(hashes.data());
+    }
     auto& dirty = liverpool->reg_dirty;
     const bool full = !pipe_synced;
     pipe_synced = true;

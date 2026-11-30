@@ -22,4 +22,11 @@ using SubmitObserver = void (*)(PacketQueue queue, u32 vqid, const u32* dcb, u32
                                 const u32* ccb, u32 ccb_dwords);
 inline SubmitObserver g_submit_observer = nullptr;
 
+// sotcport: called when the command processor has chosen the pipeline of the draw or dispatch
+// whose packet the packet observer saw last (same thread): the program hash (the OrbShdr
+// footer's) of each hardware stage it uses (by Shader::HwStage: Fragment, Vertex, Geometry,
+// Export, Hull, Local, Compute; 0 = not used). Validation of the native renderer.
+using PipelineObserver = void (*)(const u64* program_hashes);
+inline PipelineObserver g_pipeline_observer = nullptr;
+
 } // namespace AmdGpu

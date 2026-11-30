@@ -9,10 +9,12 @@
 #include <map>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "hle/kernel/gpu_memory.h"
 
 namespace render::native {
 
@@ -93,7 +95,18 @@ struct Expected {
     const u32* packet;
     u32 opcode;
     std::vector<u32> registers; // DrawRanges + the draw values, or the compute registers
+    std::array<u64, 7> programs; // program hash by hardware stage (see Programs)
 };
+
+// Hardware stages, as Shader::HwStage numbers them.
+enum Stage : u32 { Fragment, Vertex, Geometry, Export, Hull, Local, Compute };
+// VGT_SHADER_STAGES_EN values the game's pipelines use (AmdGpu::ShaderStageEnable).
+constexpr u32 StagesEsGs = 0xB0;
+constexpr u32 StagesLsHs = 0x45;
+// COMPUTE_PGM_LO within a queue's compute registers (from COMPUTE_DISPATCH_INITIATOR).
+constexpr u32 ComputeProgramWord = 0xC;
+constexpr u32 ColorControl = ContextBase + 0x202;  // CB_COLOR_CONTROL
+constexpr u32 PrimitiveType = UconfigBase + 0x242; // VGT_PRIMITIVE_TYPE
 
 class Frontend {
 public:
@@ -165,10 +178,51 @@ public:
         }
         stats.frontend_only += at;
         pending.erase(pending.begin(), pending.begin() + static_cast<ptrdiff_t>(at));
+        if (awaiting_pipeline) {
+            NoPipeline(); // the layer ran the last one without a pipeline (filtered)
+        }
         const Expected item = std::move(pending.front());
         pending.pop_front();
         Compare(item, draw);
+        awaiting_programs = item.programs;
+        awaiting_draw = draw;
+        // CB_COLOR_CONTROL's mode and VGT_PRIMITIVE_TYPE, from the compared registers.
+        awaiting_mode = draw ? (item.registers[ColorControl - ContextBase] >> 4) & 7 : 0;
+        awaiting_primitive =
+            draw ? item.registers[0x400 + ComputeShOffset + (PrimitiveType - UconfigBase - 0x200)]
+                 : 0;
+        awaiting_pipeline = true;
         Report();
+    }
+
+    // A draw or dispatch the layer ran without choosing a pipeline: what kind (draws: CB mode and
+    // primitive type; dispatches: the program).
+    void NoPipeline() {
+        ++stats.no_pipeline;
+        const u64 key = awaiting_draw ? (u64{1} << 63) | (u64{awaiting_mode} << 32) | awaiting_primitive
+                                      : awaiting_programs[Compute];
+        ++stats.no_pipeline_kinds[key];
+    }
+
+    // The layer chose the pipeline of the draw or dispatch compared last.
+    void OnLayerPipeline(const u64* layer) {
+        std::scoped_lock lock{mutex};
+        if (!awaiting_pipeline) {
+            return;
+        }
+        awaiting_pipeline = false;
+        bool same = true;
+        for (u32 stage = 0; stage < 7; ++stage) {
+            if (awaiting_programs[stage] != layer[stage]) {
+                same = false;
+                auto& diff = stats.program_differences[stage];
+                if (diff.count++ == 0) {
+                    diff.mine = awaiting_programs[stage];
+                    diff.layer = layer[stage];
+                }
+            }
+        }
+        ++(same ? stats.programs_same : stats.programs_different);
     }
 
 private:
@@ -307,6 +361,82 @@ private:
         }
     }
 
+    // The programs a draw or dispatch runs, by hardware stage, chosen as the GPU layer chooses
+    // them (PipelineCache::RefreshGraphicsStages): the pixel shader, then the stages
+    // VGT_SHADER_STAGES_EN turns on.
+    std::array<u64, 7> Programs(u32 qid, bool draw) {
+        std::array<u64, 7> hashes{};
+        if (!draw) {
+            const auto& cs = compute[qid];
+            if (cs.size() > ComputeProgramWord + 1) {
+                hashes[Compute] = ProgramHash(cs[ComputeProgramWord], cs[ComputeProgramWord + 1]);
+            }
+            return hashes;
+        }
+        auto program = [&](Stage stage) {
+            const u32 index = indices.programs[stage];
+            hashes[stage] = ProgramHash(regs[index], regs[index + 1]);
+        };
+        program(Fragment);
+        switch (regs[indices.stage_enable]) {
+        case StagesEsGs:
+            program(Export);
+            program(Geometry);
+            break;
+        case StagesLsHs:
+            program(Hull);
+            program(Vertex);
+            program(Local);
+            break;
+        default:
+            program(Vertex);
+            break;
+        }
+        return hashes;
+    }
+
+    // The program hash (the OrbShdr footer's shader_hash) of the code SPI_SHADER_PGM_LO/HI point
+    // to, read through the backing mapping as the GPU layer reads it (AmdGpu::GetParams). The
+    // footer's place is kept per address and checked again on each use (code can be replaced).
+    u64 ProgramHash(u32 lo, u32 hi) {
+        const u64 address = (u64{lo} | (u64{hi & 0xFF} << 32)) << 8;
+        if (address == 0) {
+            return 0;
+        }
+        const u8* code = hle::kernel::BackingAddress(address);
+        if (!code) {
+            ++stats.bad_program;
+            return 0;
+        }
+        static constexpr char Signature[] = {'O', 'r', 'b', 'S', 'h', 'd', 'r'};
+        auto hash_at = [&](u32 word) -> u64 {
+            const u8* footer = code + u64{word} * 4;
+            if (std::memcmp(footer, Signature, sizeof(Signature)) != 0) {
+                return 0;
+            }
+            u64 hash;
+            std::memcpy(&hash, footer + 16, sizeof(hash)); // BinaryInfo::shader_hash
+            return hash;
+        };
+        if (const auto it = footers.find(address); it != footers.end()) {
+            if (const u64 hash = hash_at(it->second)) {
+                return hash;
+            }
+        }
+        ++stats.program_scans;
+        const u64 limit = hle::kernel::ClampToMapped(address, 0x4000 * 4) / 4;
+        for (u32 word = 0; word + 8 <= limit; ++word) {
+            if (code[u64{word} * 4] == 'O') {
+                if (const u64 hash = hash_at(word)) {
+                    footers[address] = word;
+                    return hash;
+                }
+            }
+        }
+        ++stats.bad_program;
+        return 0;
+    }
+
     void SetRegs(u32 first, const u32* values, u32 count) {
         if (first >= NumRegs) {
             ++stats.bad_register;
@@ -329,7 +459,7 @@ private:
             ++(draw ? stats.draws : stats.dispatches);
             return;
         }
-        Expected item{packet, opcode, {}};
+        Expected item{packet, opcode, {}, Programs(qid, draw)};
         if (draw) {
             item.registers.reserve(0x700);
             for (const auto& range : DrawRanges) {
@@ -409,6 +539,27 @@ private:
                  stats.dispatches_different, stats.frontend_only, stats.layer_only,
                  stats.indirect_buffers, stats.cond_execs, stats.cond_skips, stats.rewinds,
                  stats.dropped, stats.bad_type, stats.bad_queue, stats.bad_register);
+        LOG_INFO("Native",
+                 "frontend: programs {} same, {} different, {} without a pipeline in the layer; "
+                 "{} footer scans, {} not found",
+                 stats.programs_same, stats.programs_different, stats.no_pipeline,
+                 stats.program_scans, stats.bad_program);
+        for (const auto& [key, count] : stats.no_pipeline_kinds) {
+            if (key >> 63) {
+                LOG_INFO("Native", "frontend:   no pipeline: {} draws, CB mode {}, primitive {:#x}",
+                         count, (key >> 32) & 7, key & 0xFFFFFFFF);
+            } else {
+                LOG_INFO("Native", "frontend:   no pipeline: {} dispatches of {:#018x}", count, key);
+            }
+        }
+        for (u32 stage = 0; stage < 7; ++stage) {
+            const auto& diff = stats.program_differences[stage];
+            if (diff.count) {
+                LOG_INFO("Native", "frontend:   stage {}: {} different (first: frontend {:#018x}, "
+                                   "layer {:#018x})",
+                         stage, diff.count, diff.mine, diff.layer);
+            }
+        }
         // The registers that differed most since the last report.
         std::vector<std::pair<u32, Difference>> top(stats.differences.begin(),
                                                     stats.differences.end());
@@ -425,7 +576,8 @@ private:
 
     struct Difference {
         u64 count = 0;
-        u32 mine = 0, layer = 0, opcode = 0;
+        u64 mine = 0, layer = 0;
+        u32 opcode = 0;
     };
     struct Stats {
         u64 submits = 0, packets = 0, decode_ns = 0;
@@ -433,7 +585,10 @@ private:
         u64 dispatches_same = 0, dispatches_different = 0;
         u64 frontend_only = 0, layer_only = 0, dropped = 0;
         u64 indirect_buffers = 0, cond_execs = 0, cond_skips = 0, rewinds = 0, deep_ib = 0;
-        u64 bad_type = 0, bad_queue = 0, bad_register = 0;
+        u64 bad_type = 0, bad_queue = 0, bad_register = 0, bad_program = 0, program_scans = 0;
+        u64 programs_same = 0, programs_different = 0, no_pipeline = 0;
+        std::array<Difference, 7> program_differences{};
+        std::map<u64, u64> no_pipeline_kinds;
         std::array<u64, 256> opcodes{};
         std::map<u32, Difference> differences;
         std::chrono::steady_clock::time_point last_report = std::chrono::steady_clock::now();
@@ -450,6 +605,11 @@ private:
     gpu::DrawRegisterIndices indices{};
     std::array<u32, 8> draw_values{};
     std::array<std::deque<Expected>, NumQueues> expected;
+    std::unordered_map<u64, u32> footers; // program address -> OrbShdr footer (words)
+    bool awaiting_pipeline = false;       // OnLayerPipeline compares awaiting_programs
+    bool awaiting_draw = false;
+    u32 awaiting_mode = 0, awaiting_primitive = 0;
+    std::array<u64, 7> awaiting_programs{};
     Stats stats;
 };
 
@@ -473,6 +633,8 @@ void InstallFrontend() {
         gpu::SetPacketObserver([](const u32* packet, u32, u32 queue) {
             g_frontend->OnLayerPacket(packet, queue);
         });
+        gpu::SetPipelineObserver(
+            [](const std::uint64_t* hashes) { g_frontend->OnLayerPipeline(hashes); });
     }
 }
 
