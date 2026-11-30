@@ -430,7 +430,7 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
                 }
                 temporary.push_back(copy);
                 copies.push_back({window, offset, copy.buffer, size + adjust});
-                outputs.push_back({b.address, size, {}});
+                outputs.push_back({.address = b.address, .size = size});
                 written.push_back({outputs.size() - 1, copy, adjust});
                 buffer_infos.push_back({copy.buffer, 0, size + adjust});
             } else {
@@ -472,6 +472,13 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
 
     // --- images ----------------------------------------------------------------------------
     std::vector<std::pair<ImageCache::Entry*, size_t>> uploads; // entry, binding index
+    std::vector<bool> storage_slots; // per image descriptor: a storage image
+    struct WrittenImage {
+        size_t output;
+        ImageCache::Entry* entry;
+        vk::HostBuffer before, after;
+    };
+    std::vector<WrittenImage> written_images;
     std::vector<VkDescriptorImageInfo> table_free_infos;
     for (size_t j = 0; j < program.image_bindings.size(); ++j) {
         const auto& b = program.image_bindings[j];
@@ -483,10 +490,13 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
             }
             continue;
         }
-        if (b.per_mip_descriptors || b.written || b.storage) {
+        if (b.per_mip_descriptors) {
             cleanup();
-            return b.per_mip_descriptors ? "skip: per-mip image descriptors"
-                                         : "skip: storage image";
+            return "skip: per-mip image descriptors";
+        }
+        if ((b.written || b.storage) && (b.block || b.depth_image)) {
+            cleanup();
+            return "skip: storage image of a compressed or depth format";
         }
         ImageCache::Entry* entry = images.Get(b);
         if (!entry) {
@@ -503,6 +513,26 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
             tail.push_back(TableIndex(view));
         } else {
             image_infos.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
+            storage_slots.push_back(b.written); // as the layout (the layer's ComputePipeline)
+        }
+        if (b.written) {
+            // Read back before and after the run.
+            vk::HostBuffer before, after;
+            if (!device.CreateHostBuffer(b.guest_size, before) ||
+                !device.CreateHostBuffer(b.guest_size, after)) {
+                cleanup();
+                return "error: no image readback buffer";
+            }
+            std::memset(before.data, 0, b.guest_size);
+            std::memset(after.data, 0, b.guest_size);
+            temporary.push_back(before);
+            temporary.push_back(after);
+            Output& output = outputs.emplace_back();
+            output.address = b.address;
+            output.size = b.guest_size;
+            output.image = true;
+            output.binding = b;
+            written_images.push_back({outputs.size() - 1, entry, before, after});
         }
     }
     const size_t first_sampler = image_infos.size();
@@ -533,15 +563,16 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
     const u32 buffer_count = static_cast<u32>(buffer_infos.size());
     const u32 image_count = static_cast<u32>(first_sampler);
     const u32 sampler_count = static_cast<u32>(image_infos.size() - first_sampler);
-    const VkDescriptorPoolSize sizes[3] = {
+    const VkDescriptorPoolSize sizes[4] = {
         {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, std::max(buffer_count, 1u)},
         {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, std::max(image_count, 1u)},
         {VK_DESCRIPTOR_TYPE_SAMPLER, std::max(sampler_count, 1u)},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, std::max(image_count, 1u)},
     };
     const VkDescriptorPoolCreateInfo pool_info{
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = 1,
-        .poolSizeCount = 3,
+        .poolSizeCount = 4,
         .pPoolSizes = sizes,
     };
     VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -576,8 +607,9 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
                           .dstSet = set,
                           .dstBinding = binding++,
                           .descriptorCount = 1,
-                          .descriptorType = k < first_sampler ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE
-                                                              : VK_DESCRIPTOR_TYPE_SAMPLER,
+                          .descriptorType = k >= first_sampler ? VK_DESCRIPTOR_TYPE_SAMPLER
+                                            : storage_slots[k] ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                                                               : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                           .pImageInfo = &image_infos[k]});
     }
     api.vkUpdateDescriptorSets(handle, static_cast<u32>(writes.size()), writes.data(), 0, nullptr);
@@ -593,6 +625,19 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
         for (const Copy& copy : copies) {
             const VkBufferCopy region{copy.offset, 0, copy.size};
             api.vkCmdCopyBuffer(cmd, copy.source, copy.destination, 1, &region);
+        }
+        if (!written_images.empty()) {
+            const VkMemoryBarrier uploaded_barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &uploaded_barrier, 0,
+                                     nullptr, 0, nullptr);
+            for (const auto& w : written_images) {
+                images.RecordReadback(cmd, *w.entry, w.before);
+            }
         }
         const VkMemoryBarrier ready{
             .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -617,6 +662,27 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
         };
         api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                                  VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &done, 0, nullptr, 0, nullptr);
+        if (!written_images.empty()) {
+            const VkMemoryBarrier written_barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+            };
+            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                     VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &written_barrier, 0,
+                                     nullptr, 0, nullptr);
+            for (const auto& w : written_images) {
+                images.RecordReadback(cmd, *w.entry, w.after);
+            }
+            const VkMemoryBarrier read_barrier{
+                .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+            };
+            api.vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                     VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &read_barrier, 0, nullptr,
+                                     0, nullptr);
+        }
     });
     api.vkDestroyDescriptorPool(handle, pool, nullptr);
     if (!ran || !uploaded) {
@@ -626,6 +692,11 @@ std::string Executor::Run(const Dispatch& d, std::vector<Output>& outputs) {
     for (const auto& w : written) {
         auto& output = outputs[w.output];
         output.bytes.assign(w.buffer.data + w.adjust, w.buffer.data + w.adjust + output.size);
+    }
+    for (const auto& w : written_images) {
+        auto& output = outputs[w.output];
+        output.before.assign(w.before.data, w.before.data + output.size);
+        output.bytes.assign(w.after.data, w.after.data + output.size);
     }
     cleanup();
     return "";

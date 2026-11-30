@@ -344,7 +344,7 @@ public:
         dispatch.layer_images.resize(program.image_bindings.size());
         for (size_t j = 0; j < program.image_bindings.size(); ++j) {
             const auto& b = program.image_bindings[j];
-            if (!b.address || b.written || b.storage) {
+            if (!b.address) {
                 continue;
             }
             std::vector<u8> linear(b.guest_size, 0);
@@ -396,9 +396,23 @@ public:
     // with the native run's.
     void CompareDispatch() {
         pending_dispatch = false;
-        u64 different = 0, changed = 0;
+        u64 different = 0, changed = 0, image_outputs = 0;
         for (size_t k = 0; k < pending_outputs.size(); ++k) {
             const auto& output = pending_outputs[k];
+            if (output.image) {
+                // The layer's image after its run, against the native one, row by row.
+                std::vector<u8> layer(output.size, 0);
+                std::string why;
+                const u32 levels = gpu::ReadLayerImage(output.binding, false, layer.data(), why);
+                output.binding.ForEachRow(levels, [&](u64 offset, u64 size) {
+                    for (u64 i = offset; i < offset + size && i < output.size; ++i) {
+                        different += output.bytes[i] != layer[i];
+                        changed += layer[i] != output.before[i];
+                    }
+                });
+                ++image_outputs;
+                continue;
+            }
             gpu::SyncGuestRange(output.address, output.size);
             const u8* game = hle::kernel::BackingAddress(output.address);
             const u64 size = game ? std::min(output.size, hle::kernel::ClampToMapped(
@@ -413,6 +427,20 @@ public:
             ++dispatch_results[different ? "different (the layer's run changed nothing)"
                                           : "same, but the layer's run changed nothing"];
             return;
+        }
+        if (image_outputs) {
+            if (different && pending_order_dependent) {
+                ++dispatch_results["with images: different, order-dependent"];
+                ++dispatch_order_programs[pending_hash];
+                return;
+            }
+            ++dispatch_results[different ? "with images: different" : "with images: same"];
+            if (different) {
+                ++dispatch_image_different_programs[pending_hash];
+            }
+            if (different || !changed) {
+                return;
+            }
         }
         if (different && pending_order_dependent) {
             ++dispatch_results["different, order-dependent (two native runs differ too)"];
@@ -1314,6 +1342,10 @@ private:
             for (const auto& [what, count] : dispatch_results) {
                 LOG_INFO("Native", "dispatches:   {} {}", count, what);
             }
+            for (const auto& [hash, count] : dispatch_image_different_programs) {
+                LOG_INFO("Native", "dispatches:   image output different: {:#018x} ({} times)",
+                         hash, count);
+            }
             u32 shown = 0;
             for (const auto& [hash, diff] : dispatch_different_programs) {
                 if (shown++ < 8) {
@@ -1476,6 +1508,7 @@ private:
     std::map<std::string, u64> dispatch_results;
     std::map<u64, u64> dispatch_same_programs;
     std::map<u64, u64> dispatch_order_programs;
+    std::map<u64, u64> dispatch_image_different_programs;
     bool pending_order_dependent = false;
     std::map<u64, std::pair<u64, u64>> dispatch_different_programs; // count, most bytes differing
     std::unordered_map<u64, VkShaderModule> native_modules;

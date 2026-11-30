@@ -36,6 +36,11 @@ public:
     struct Output {
         u64 address = 0, size = 0;
         std::vector<u8> bytes;
+        // A written image: its binding, and its contents before the run (linear, the layout of
+        // the binding's copies, as `bytes` after it).
+        bool image = false;
+        translate::ImageBinding binding;
+        std::vector<u8> before;
     };
     struct Dispatch {
         const translate::TranslatedProgram* program = nullptr; // DescribeLayerProgram
