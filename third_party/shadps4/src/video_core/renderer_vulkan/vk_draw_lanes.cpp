@@ -1009,7 +1009,8 @@ bool DrawLanes::DrawOne(Lane& lane, Chunk& chunk, const LeanDraw& draw) {
                 std::ranges::find(targets.color, image_id) != targets.color.end()) {
                 return fail(ReasonImageState); // a feedback loop: stage B's
             }
-            if (!entry->found_view || entry->view_backing != image.backing) {
+            if (!entry->found_view || entry->view_backing != image.backing ||
+                !r.texture_cache.OwnsView(image, entry->found_view)) {
                 return fail(ReasonImageEntry);
             }
             // UpdateImage would do nothing: tracked over its whole range and not dirty.

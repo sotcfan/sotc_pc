@@ -227,6 +227,21 @@ public:
         return slot_image_views[id];
     }
 
+    /// sotcport: whether `view` is one of the views of the image's current backing. A view kept
+    /// by pointer (the T# cache, vk_rasterizer_internal.h) is only good while it is: an image
+    /// freed and another one made in the same slot has its backing at the same address (the
+    /// backings live inside the Image), so comparing backings alone took the freed image's view,
+    /// whose slot (and bindless index) may already belong to another image (2026-11-30: the
+    /// foliage atlas drawn over the screen in tiles with SOTC_LEAN_DRAWS).
+    [[nodiscard]] bool OwnsView(const Image& image, const ImageView* view) const {
+        for (const ImageViewId view_id : image.backing->image_view_ids) {
+            if (&slot_image_views[view_id] == view) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// Get the associated depth stencil image if it is still valid.
     ImageId GetAssociatedDepth(Image& image) {
         if (!image.depth_id) {

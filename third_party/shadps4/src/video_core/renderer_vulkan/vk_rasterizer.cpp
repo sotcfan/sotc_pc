@@ -3123,6 +3123,9 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
                         desc.info.guest_address, desc.info.guest_size);
                     entry->found_image = image_id;
                     entry->found_desc = desc;
+                    // The view kept was of the image found before (maybe a freed one).
+                    entry->found_view = nullptr;
+                    entry->view_backing = nullptr;
                 }
             }
             auto* image = &texture_cache.GetImage(image_id);
@@ -3191,7 +3194,8 @@ void Rasterizer::BindTextures(const Shader::Info& stage, Shader::Backend::Bindin
             const bool cached_view = entry && !is_storage && entry->found_view &&
                                      entry->found_image == image_id &&
                                      entry->found_generation == texture_cache.RegistryGeneration() &&
-                                     entry->view_backing == image.backing;
+                                     entry->view_backing == image.backing &&
+                                     texture_cache.OwnsView(image, entry->found_view);
             VideoCore::ImageView* view_ptr;
             if (cached_view) {
                 texture_cache.UpdateImage(image_id);

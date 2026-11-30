@@ -117,8 +117,9 @@ struct ImageDescEntry {
     VideoCore::ImageId found_image{};
     ImageDesc found_desc; ///< desc as FindImage left it (overlaps adjust the view)
     /// sotcport: the view FindTexture gave for found_image and found_desc, while that image has
-    /// the backing it had then (a new backing has views of its own). Views live as long as their
-    /// image, and the image as long as found_generation is current.
+    /// the backing it had then (a new backing has views of its own). Cleared whenever found_image
+    /// is found again, and checked with TextureCache::OwnsView before use: an image freed and
+    /// another made in the same slot keeps the id and the backing's address, not the views.
     VideoCore::ImageView* found_view = nullptr;
     const void* view_backing = nullptr;
 };
