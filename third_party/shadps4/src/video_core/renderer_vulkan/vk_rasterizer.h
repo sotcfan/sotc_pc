@@ -53,6 +53,18 @@ public:
         return runtime;
     }
 
+    /// sotcport: whether CPU writes to the page at `address` are reported now.
+    [[nodiscard]] bool IsWriteTracked(VAddr address) const {
+        return page_manager.IsWriteTracked(address);
+    }
+    /// sotcport (diagnostics): the page's write tracking state, and whether images cover it.
+    [[nodiscard]] std::string DescribeTrackedPage(VAddr address) {
+        std::string text = page_manager.DescribePage(address);
+        if (texture_cache.IsImageAt(address)) {
+            text += ", image";
+        }
+        return text;
+    }
     [[nodiscard]] VideoCore::BufferCache& GetBufferCache() noexcept {
         return buffer_cache;
     }

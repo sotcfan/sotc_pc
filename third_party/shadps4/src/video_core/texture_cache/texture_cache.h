@@ -149,6 +149,13 @@ public:
         TouchImage(image);
     }
 
+    /// sotcport (diagnostics): whether some image covers the page at `address`.
+    [[nodiscard]] bool IsImageAt(VAddr address) {
+        bool found = false;
+        ForEachImageInRegion(address & ~VAddr{0xFFF}, 0x1000, [&](ImageId, Image&) { found = true; });
+        return found;
+    }
+
     /// Retrieves image whose address matches provided
     [[nodiscard]] ImageId FindImageFromRange(VAddr address, size_t size, bool ensure_valid = true);
 

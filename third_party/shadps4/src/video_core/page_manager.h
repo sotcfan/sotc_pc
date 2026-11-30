@@ -67,6 +67,8 @@ public:
     void WrittenGranules(std::vector<VAddr>& out) const;
     /// sotcport (SOTC_VERIFY_BUFFERS): a page's watcher counts, hot state and host protection.
     std::string DescribePage(VAddr addr) const;
+    /// sotcport: whether CPU writes to the page at `addr` are tracked now (reported).
+    bool IsWriteTracked(VAddr addr) const;
     /// Statistics for the SOTC_PERF report.
     std::string AsyncTrackingReport(double seconds);
 

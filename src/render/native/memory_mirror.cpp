@@ -70,6 +70,7 @@ void MemoryMirror::AddBlocks(u64 address, u64 size) {
         block->device_address = device.DeviceAddress(block->buffer);
         block->dirty = std::make_unique<std::atomic<u64>[]>(block->DirtyWords());
         block->used = std::make_unique<std::atomic<u64>[]>(block->DirtyWords());
+        block->recheck = std::make_unique<u64[]>(block->DirtyWords());
         CopyIn(*block, 0, length);
         mirrored_bytes.fetch_add(length, std::memory_order_relaxed);
         blocks.emplace(start, std::move(block));
@@ -146,11 +147,14 @@ void MemoryMirror::NoteUse(u64 address, u64 size) {
         bool any = false;
         for (u64 page = first; page <= last; ++page) {
             const u64 bit = u64{1} << (page % 64);
-            if (!(block->used[page / 64].load(std::memory_order_relaxed) & bit) &&
-                !(block->used[page / 64].fetch_or(bit, std::memory_order_relaxed) & bit)) {
-                block->dirty[page / 64].fetch_or(bit, std::memory_order_relaxed);
-                any = true;
+            if (block->used[page / 64].load(std::memory_order_relaxed) & bit) {
+                continue;
             }
+            if (gpu::LayerTracksWrites(block->start + (page << PageBits))) {
+                block->used[page / 64].fetch_or(bit, std::memory_order_relaxed);
+            }
+            block->dirty[page / 64].fetch_or(bit, std::memory_order_relaxed);
+            any = true;
         }
         if (any) {
             block->any_dirty.store(true, std::memory_order_release);
@@ -164,12 +168,20 @@ u64 MemoryMirror::Flush() {
     u64 copied = 0;
     for (auto& [start, owned] : blocks) {
         Block& block = *owned;
-        if (!block.any_dirty.exchange(false, std::memory_order_acq_rel)) {
+        const bool dirty = block.any_dirty.exchange(false, std::memory_order_acq_rel);
+        const bool recheck = block.any_recheck;
+        if (!dirty && !recheck) {
             continue;
         }
+        block.any_recheck = dirty;
         const u64 words = block.DirtyWords();
         for (u64 word = 0; word < words; ++word) {
-            u64 bits = block.dirty[word].exchange(0, std::memory_order_acq_rel);
+            // Pages copied at the last flush are copied once more (shadow mode): the GPU layer
+            // reports a write when it faults, before the write lands, and writes that follow
+            // until it protects the page again are not reported.
+            const u64 fresh = block.dirty[word].exchange(0, std::memory_order_acq_rel);
+            u64 bits = fresh | block.recheck[word];
+            block.recheck[word] = fresh;
             while (bits) {
                 // A run of dirty pages in this word.
                 const u32 first = static_cast<u32>(std::countr_zero(bits));
@@ -218,8 +230,10 @@ MemoryMirror::VerifyResult MemoryMirror::Verify(std::span<const u64> pages) {
             // not reported, so the difference is expected in shadow mode.
             if (gpu::LayerCpuModified(page, u64{1} << PageBits)) {
                 ++result.different_unprotected;
-            } else if (result.different++ == 0) {
-                result.first_different = page;
+            } else {
+                if (result.different++ == 0) {
+                    result.first_different = page;
+                }
             }
         }
     }

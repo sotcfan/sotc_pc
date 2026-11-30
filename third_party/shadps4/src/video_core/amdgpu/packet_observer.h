@@ -45,5 +45,8 @@ inline ProgramObserver g_program_observer = nullptr;
 // The native renderer's memory mirror (shadow mode).
 using CpuWriteObserver = void (*)(u64 address, u64 size);
 inline CpuWriteObserver g_cpu_write_observer = nullptr;
+// sotcport: called when the GPU layer itself writes game memory through the backing mapping
+// (readbacks of GPU data, labels, results computed on the CPU), which write tracking never sees.
+inline CpuWriteObserver g_backing_write_observer = nullptr;
 
 } // namespace AmdGpu

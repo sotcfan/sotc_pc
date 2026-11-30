@@ -1203,6 +1203,11 @@ void PageManager::WaitTracked(u64 epoch) {
 #endif
 }
 
+bool PageManager::IsWriteTracked(VAddr addr) const {
+    const auto* state = impl->cached_pages.find(addr >> PM_PAGE_BITS);
+    return state && state->num_write_watchers > 0;
+}
+
 std::string PageManager::DescribePage(VAddr addr) const {
     const u64 page = addr >> PM_PAGE_BITS;
     std::string text;

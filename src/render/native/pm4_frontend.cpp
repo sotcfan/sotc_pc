@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <csetjmp>
+#include <csignal>
 #include <condition_variable>
 #include <cstdlib>
 #include <cstring>
@@ -18,6 +20,7 @@
 
 #include "common/log.h"
 #include "gpu/gpu.h"
+#include "loader/crash.h"
 #include "hle/kernel/gpu_memory.h"
 #include "render/native/memory_mirror.h"
 #include "render/vulkan/device.h"
@@ -142,6 +145,32 @@ constexpr u32 ComputeProgramWord = 0xC;
 constexpr u32 ComputeUserDataWord = 0x40; // COMPUTE_USER_DATA_0
 constexpr u32 ColorControl = ContextBase + 0x202;  // CB_COLOR_CONTROL
 constexpr u32 PrimitiveType = UconfigBase + 0x242; // VGT_PRIMITIVE_TYPE
+
+// The SRT walk of an item resolved ahead of the GPU can follow a pointer the game has not set
+// yet, or one into memory freed since (the GPU layer walks only when the GPU gets there): a fault
+// in a guarded walk returns to the walk's caller instead of ending the process.
+thread_local sigjmp_buf* t_walk_guard = nullptr;
+
+bool WalkFaultHandler(void*, void*) {
+    if (sigjmp_buf* guard = t_walk_guard) {
+        t_walk_guard = nullptr;
+        siglongjmp(*guard, 1);
+    }
+    return false;
+}
+
+// Runs `walker` with faults caught; false when it faulted (the flattened data is then partial).
+bool GuardedWalk(u64* (*walker)(const u32*, u32*, u64*), const u32* user_data, u32* flat,
+                 u64* read_log) {
+    sigjmp_buf guard;
+    if (sigsetjmp(guard, 1) != 0) {
+        return false;
+    }
+    t_walk_guard = &guard;
+    walker(user_data, flat, read_log);
+    t_walk_guard = nullptr;
+    return true;
+}
 
 class Frontend {
 public:
@@ -301,8 +330,9 @@ public:
             if (const auto it = walkers.find(layer[stage]); it != walkers.end()) {
                 std::vector<u32> now(mine.size(), 0);
                 std::memcpy(now.data(), mine.data(), 16 * sizeof(u32));
-                if (it->second.walker) {
-                    it->second.walker(mine.data(), now.data(), read_log.data());
+                if (it->second.walker &&
+                    !GuardedWalk(it->second.walker, mine.data(), now.data(), read_log.data())) {
+                    ++stats.walk_faults;
                 }
                 ++(now[first] == layer_flats[stage][first] ? stats.flats_changed_after
                                                            : stats.flats_not_memory);
@@ -593,8 +623,11 @@ private:
             auto& flat = item.flats[stage];
             flat.assign(std::max<u32>(it->second.flat_dwords, 16), 0);
             std::memcpy(flat.data(), user_data, 16 * sizeof(u32));
-            if (it->second.walker) {
-                it->second.walker(user_data, flat.data(), read_log.data());
+            if (it->second.walker &&
+                !GuardedWalk(it->second.walker, user_data, flat.data(), read_log.data())) {
+                ++stats.walk_faults;
+                flat.clear(); // unknown: compared as not resolved
+                continue;
             }
             flat.resize(it->second.flat_dwords);
             // N3a: the game memory the item's buffers cover (its working set).
@@ -621,6 +654,19 @@ private:
         const u64 last = (range.address + range.size - 1) >> 16;
         if (mirror && last - first <= 4096) {
             mirror->NoteUse(range.address, range.size);
+            // At use: every 2048th binding, the mirror is flushed (as the native renderer will
+            // before the work runs) and the binding's first page compared with game memory.
+            if ((stats.buffer_bindings & 2047) == 0) {
+                mirror->Flush();
+                const u64 page = range.address & ~u64{0xFFF};
+                const auto check = mirror->Verify({&page, 1});
+                stats.use_checked += check.checked;
+                stats.use_different += check.different;
+                stats.use_layer_gpu += check.layer_gpu;
+                if (check.different && !stats.use_first_different) {
+                    stats.use_first_different = page;
+                }
+            }
         }
         if (last - first > 4096) {
             ++stats.huge_buffers; // > 256 MiB: counted, not walked
@@ -873,8 +919,8 @@ private:
                  stats.timed ? stats.resolve_us / stats.timed : 0.0,
                  stats.timed ? stats.lead_us / stats.timed : 0.0, stats.waits_on_registers);
         LOG_INFO("Native", "frontend: after GPU label waits, read at submission anyway: {} same as "
-                           "the layer, {} different",
-                 stats.speculative_same, stats.speculative_different);
+                           "the layer, {} different; SRT walks that faulted {}",
+                 stats.speculative_same, stats.speculative_different, stats.walk_faults);
         LOG_INFO("Native", "frontend: buffers: {} bindings, {:.1f} GB bound; {} distinct 64 KiB pages "
                            "({} MiB), {} written ({} MiB); {} over 256 MiB",
                  stats.buffer_bindings, stats.buffer_bytes / 1e9, stats.pages_read.size(),
@@ -920,35 +966,20 @@ private:
             }
         }
         if (mirror) {
+            LOG_INFO("Native", "mirror at use: {} pages compared, {} different (first {:#x}), {} "
+                               "written by the layer's GPU",
+                     stats.use_checked, stats.use_different, stats.use_first_different,
+                     stats.use_layer_gpu);
+        }
+        if (mirror) {
             // N3b: bring the mirror up to date, then compare a sample of the pages the items
             // used with game memory.
             const auto flush_start = Clock::now();
             const u64 flushed = mirror->Flush();
             const double flush_ms =
                 std::chrono::duration<double, std::milli>(Clock::now() - flush_start).count();
-            // Two samples: pages only read by shaders (the CPU alone writes them), and pages some
-            // shader writes (the layer's readbacks bring GPU data into game memory unreported).
-            for (const bool gpu_written : {false, true}) {
-                std::vector<u64> sample;
-                u64 n = 0;
-                for (const u64 page64k : stats.pages_read) {
-                    if (stats.pages_written.contains(page64k) != gpu_written) {
-                        continue;
-                    }
-                    if ((n++ % 17) == 0 && sample.size() < 192) {
-                        sample.push_back((page64k << 16) + ((n * 4096) & 0xF000));
-                    }
-                }
-                const auto check = mirror->Verify(sample);
-                LOG_INFO("Native",
-                         "mirror: {:.2f} GiB, flushed {:.1f} MiB in {:.1f} ms; {} pages: {} "
-                         "compared, {} different (first {:#x}) + {} where the layer's tracking is "
-                         "off, {} dirty, {} written by the layer's GPU, {} not mirrored",
-                         mirror->Size() / double(1ull << 30), flushed / double(1 << 20), flush_ms,
-                         gpu_written ? "shader-written" : "read-only", check.checked,
-                         check.different, check.first_different, check.different_unprotected,
-                         check.dirty, check.layer_gpu, check.unmirrored);
-            }
+            LOG_INFO("Native", "mirror: {:.2f} GiB, flushed {:.1f} MiB in {:.1f} ms",
+                     mirror->Size() / double(1ull << 30), flushed / double(1 << 20), flush_ms);
         }
         // The registers that differed most since the last report.
         std::vector<std::pair<u32, Difference>> top(stats.differences.begin(),
@@ -984,10 +1015,11 @@ private:
         u64 flats_different_after_wait = 0, flats_different_no_wait = 0;
         u64 resolved_at_submission = 0, resolved_later = 0, unresolved_at_layer = 0, timed = 0;
         u64 waits_on_registers = 0, unresolved_gpu_label = 0, unresolved_cpu_label = 0;
-        u64 speculative_same = 0, speculative_different = 0;
+        u64 speculative_same = 0, speculative_different = 0, walk_faults = 0;
         double lead_us = 0, resolve_us = 0;
         u64 buffer_bindings = 0, buffer_bytes = 0, huge_buffers = 0;
         u64 largest_size = 0, largest_address = 0;
+        u64 use_checked = 0, use_different = 0, use_layer_gpu = 0, use_first_different = 0;
         std::unordered_set<u64> pages_read, pages_written;
         std::map<u64, Difference> flat_differences; // by program
         std::array<u64, 256> opcodes{};
@@ -1040,6 +1072,7 @@ private:
 
 Frontend* g_frontend = nullptr;
 
+
 } // namespace
 
 void InstallFrontend() {
@@ -1052,6 +1085,7 @@ void InstallFrontend() {
     }
     g_frontend = new Frontend{};
     g_frontend->validate = name == "shadow";
+    crash::AddAccessFaultHandler(WalkFaultHandler, 1000); // after the GPU layer's own
     if (g_frontend->validate) {
         g_frontend->StartResolver();
         // N3b: the memory mirror, kept up to date by the layer's write tracking.
@@ -1059,6 +1093,11 @@ void InstallFrontend() {
             g_frontend->mirror = MemoryMirror::Create(*device);
             if (g_frontend->mirror) {
                 gpu::SetCpuWriteObserver([](std::uint64_t address, std::uint64_t size) {
+                    g_frontend->mirror->NoteCpuWrite(address, size);
+                });
+                // What the layer writes into game memory itself (readbacks, labels): in the
+                // native renderer the GPU writes the mirror directly; here it is copied in.
+                gpu::SetLayerWriteObserver([](std::uint64_t address, std::uint64_t size) {
                     g_frontend->mirror->NoteCpuWrite(address, size);
                 });
             }

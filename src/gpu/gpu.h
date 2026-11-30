@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 #include <string>
 
@@ -90,12 +91,20 @@ void SetProgramObserver(ProgramObserver observer);
 // fault or a tracking scan), from the thread that found it. Set before the game starts.
 using CpuWriteObserver = void (*)(std::uint64_t address, std::uint64_t size);
 void SetCpuWriteObserver(CpuWriteObserver observer);
+// `observer` gets every range the GPU layer writes into game memory itself (readbacks of GPU
+// data, labels, results computed on the CPU), which write tracking never reports.
+void SetLayerWriteObserver(CpuWriteObserver observer);
 // Whether the GPU layer's GPU wrote any of [address, address + size) since the CPU's copy was
 // last brought up to date (the layer's buffer cache). Validation of the native renderer.
 bool LayerGpuModified(std::uint64_t address, std::uint64_t size);
 // Whether the GPU layer holds any of [address, address + size) as written by the CPU and not
 // uploaded yet: its write tracking is off there, so further CPU writes go unreported.
 bool LayerCpuModified(std::uint64_t address, std::uint64_t size);
+// Whether the GPU layer tracks CPU writes to the page at `address` now (they are reported to the
+// CPU write observer).
+bool LayerTracksWrites(std::uint64_t address);
+// The GPU layer's tracking state of the page at `address`, as text (diagnostics, slow).
+std::string DescribeLayerPage(std::uint64_t address);
 // The game memory buffers (V#s) program `info` (from the program observer) reads or writes, for
 // the flattened user data `flat` (`flat_dwords` dwords). Any thread.
 struct BufferRange {

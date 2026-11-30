@@ -348,6 +348,8 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
     if (!hle::kernel::BackingAddress(target)) {
         return false;
     }
+    const VAddr start = target;
+    const u64 total = size;
     while (size) {
         const u64 copy = std::min<u64>(TrackPage - target % TrackPage, size);
         if (u8* backing = hle::kernel::BackingAddress(target)) {
@@ -356,6 +358,12 @@ bool MemoryManager::TryWriteBacking(void* address, const void* data, u64 size) {
         target += copy;
         source += copy;
         size -= copy;
+    }
+    // sotcport: the native renderer's memory mirror (shadow mode) learns of what the GPU layer
+    // writes into game memory itself (readbacks, labels), which no write tracking sees. Told
+    // after the write, so a flush in between cannot copy the old bytes and clear the page.
+    if (AmdGpu::g_backing_write_observer) [[unlikely]] {
+        AmdGpu::g_backing_write_observer(start, total);
     }
     return true;
 }
@@ -1144,6 +1152,10 @@ void SetCpuWriteObserver(CpuWriteObserver observer) {
     AmdGpu::g_cpu_write_observer = reinterpret_cast<AmdGpu::CpuWriteObserver>(observer);
 }
 
+void SetLayerWriteObserver(CpuWriteObserver observer) {
+    AmdGpu::g_backing_write_observer = reinterpret_cast<AmdGpu::CpuWriteObserver>(observer);
+}
+
 bool LayerGpuModified(std::uint64_t address, std::uint64_t size) {
     return Core::g_rasterizer &&
            Core::g_rasterizer->GetBufferCache().IsRegionGpuModified(address, size);
@@ -1152,6 +1164,14 @@ bool LayerGpuModified(std::uint64_t address, std::uint64_t size) {
 bool LayerCpuModified(std::uint64_t address, std::uint64_t size) {
     return Core::g_rasterizer &&
            Core::g_rasterizer->GetBufferCache().IsRegionCpuModified(address, size);
+}
+
+bool LayerTracksWrites(std::uint64_t address) {
+    return Core::g_rasterizer && Core::g_rasterizer->IsWriteTracked(address);
+}
+
+std::string DescribeLayerPage(std::uint64_t address) {
+    return Core::g_rasterizer ? Core::g_rasterizer->DescribeTrackedPage(address) : std::string{};
 }
 
 void ListProgramBuffers(const void* program, const std::uint32_t* flat, std::uint32_t flat_dwords,
