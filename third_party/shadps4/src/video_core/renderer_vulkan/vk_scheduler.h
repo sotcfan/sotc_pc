@@ -414,6 +414,17 @@ public:
         used = 0;
     }
 
+    /// sotcport (draw lanes): drops the commands without running them.
+    void Discard() {
+        for (CommandBase* command = first; command;) {
+            CommandBase* const next = command->next;
+            command->~CommandBase();
+            command = next;
+        }
+        first = last = nullptr;
+        used = 0;
+    }
+
     [[nodiscard]] bool Empty() const noexcept {
         return first == nullptr;
     }
@@ -441,6 +452,21 @@ private:
     size_t used = 0;
     CommandBase* first{};
     CommandBase* last{};
+};
+
+/// sotcport (draw lanes, see DrawLanes): the commands one lane thread records for its
+/// part of a run of draws, with the recording state that goes with them (render pass, dynamic
+/// state). While a thread has a lane stream (Scheduler::BeginLane), everything it records goes
+/// there instead of the scheduler's own stream; stage B then appends the lanes' streams to its
+/// own in stream order (Scheduler::AppendLane), so the recording thread runs them as if stage B
+/// had recorded them itself.
+struct LaneStream {
+    std::unique_ptr<RecordChunk> chunk; ///< being filled
+    std::vector<std::unique_ptr<RecordChunk>> full;
+    u64 serial = 0;
+    RenderState render_state{};
+    bool is_rendering = false;
+    DynamicState dynamic_state{};
 };
 
 class Scheduler {
@@ -473,7 +499,7 @@ public:
     /// Ends current rendering scope.
     /// sotcport: whether a render pass is open.
     [[nodiscard]] bool IsRendering() const noexcept {
-        return is_rendering;
+        return lane_stream ? lane_stream->is_rendering : is_rendering;
     }
 
     void EndRendering();
@@ -496,12 +522,29 @@ public:
 
     /// Returns the current render state.
     const RenderState& GetRenderState() const {
-        return render_state;
+        return lane_stream ? lane_stream->render_state : render_state;
     }
 
     /// Returns the current pipeline dynamic state tracking.
     DynamicState& GetDynamicState() {
-        return dynamic_state;
+        return lane_stream ? lane_stream->dynamic_state : dynamic_state;
+    }
+
+    /// sotcport (draw lanes): on a lane thread, sends what it records to `lane` until EndLane(),
+    /// starting from the render pass the scheduler's own stream is in and with every dynamic
+    /// state dirty (the lane does not know what the lanes before it leave). Stage B is waiting
+    /// for the lanes meanwhile (or is one of them): nothing changes the scheduler's own state.
+    void BeginLane(LaneStream& lane);
+    void EndLane() {
+        lane_stream = nullptr;
+    }
+    /// sotcport (draw lanes), stage B: the lane's commands go after everything recorded so far,
+    /// and the scheduler's render pass and dynamic state become those the lane left.
+    void AppendLane(LaneStream& lane);
+    /// sotcport (draw lanes): drops what the lane recorded (a lane after one that stopped).
+    void DiscardLane(LaneStream& lane);
+    [[nodiscard]] static bool OnLane() noexcept {
+        return lane_stream != nullptr;
     }
 
     /// Returns the current command buffer, for recording on the calling thread. With threaded
@@ -522,6 +565,8 @@ public:
     void CheckOwnerSlow() const;
 
     [[gnu::noinline]] vk::CommandBuffer CommandBuffer() {
+        // sotcport (draw lanes): a lane only records deferred commands.
+        ASSERT_MSG(!lane_stream, "direct recording on a draw lane");
         CheckOwner(); // TEMP
         ++record_serial; // sotcport: the caller records directly
         if (recording_threaded && !direct_mode) {
@@ -542,6 +587,16 @@ public:
     /// recording thread.
     template <typename Func>
     void Record(Func&& func) {
+        if (LaneStream* lane = lane_stream) [[unlikely]] { // sotcport (draw lanes)
+            ++lane->serial;
+            if (!lane->chunk->Push(std::forward<Func>(func))) {
+                lane->full.push_back(std::move(lane->chunk));
+                lane->chunk = AcquireChunk();
+                const bool pushed = lane->chunk->Push(std::forward<Func>(func));
+                ASSERT(pushed);
+            }
+            return;
+        }
         CheckOwner(); // TEMP (two-stage draw pipeline)
         ++record_serial;
         if (!recording_threaded || direct_mode) {
@@ -559,12 +614,12 @@ public:
     /// sotcport: changes with every command recorded (Record, CommandBuffer): whether anything
     /// was recorded since a given point (Rasterizer::TryChainIndirectDraw).
     [[nodiscard]] u64 RecordSerial() const noexcept {
-        return record_serial;
+        return lane_stream ? lane_stream->serial : record_serial;
     }
 
     /// sotcport: whether Record() defers commands to the recording thread right now.
     [[nodiscard]] bool IsRecordingDeferred() const noexcept {
-        return recording_threaded && !direct_mode;
+        return lane_stream || (recording_threaded && !direct_mode);
     }
 
     /// sotcport: makes room for `bytes` of RecordAllocate() data plus the command that
@@ -575,16 +630,16 @@ public:
             return;
         }
         ASSERT(bytes + 1024 <= RecordChunk::Capacity);
-        if (RecordChunk::Capacity - record_chunk->Size() < bytes + 1024) {
-            full_chunks.push_back(std::move(record_chunk));
-            record_chunk = AcquireChunk();
+        auto& chunk = CurrentChunk();
+        if (RecordChunk::Capacity - chunk->Size() < bytes + 1024) {
+            NextChunk();
         }
     }
 
     /// sotcport: storage in the current block (after ReserveRecordData covering it); only
     /// while IsRecordingDeferred().
     void* RecordAllocate(size_t bytes, size_t align) {
-        void* data = record_chunk->Allocate(bytes, align);
+        void* data = CurrentChunk()->Allocate(bytes, align);
         ASSERT(data);
         return data;
     }
@@ -593,16 +648,15 @@ public:
     /// (which must use it) has run; without threaded recording, returns `data` itself.
     template <typename T>
     std::span<const T> RecordData(std::span<const T> data) {
-        if (!recording_threaded || direct_mode || data.empty()) {
+        if (!IsRecordingDeferred() || data.empty()) {
             return data;
         }
         const size_t bytes = data.size_bytes();
         // Room for the data and the command after it, so that both share a block.
-        if (RecordChunk::Capacity - record_chunk->Size() < bytes + alignof(T) + 1024) {
-            full_chunks.push_back(std::move(record_chunk));
-            record_chunk = AcquireChunk();
+        if (RecordChunk::Capacity - CurrentChunk()->Size() < bytes + alignof(T) + 1024) {
+            NextChunk();
         }
-        auto* dst = static_cast<T*>(record_chunk->Allocate(bytes, alignof(T)));
+        auto* dst = static_cast<T*>(CurrentChunk()->Allocate(bytes, alignof(T)));
         std::memcpy(static_cast<void*>(dst), data.data(), bytes);
         return {dst, data.size()};
     }
@@ -665,6 +719,22 @@ private:
 
     std::unique_ptr<RecordChunk> AcquireChunk();
     void RecorderThread(std::stop_token stoken);
+
+    /// sotcport (draw lanes): the block deferred commands go to on this thread, and moving on
+    /// to a new one.
+    std::unique_ptr<RecordChunk>& CurrentChunk() {
+        return lane_stream ? lane_stream->chunk : record_chunk;
+    }
+    void NextChunk() {
+        if (LaneStream* lane = lane_stream) {
+            lane->full.push_back(std::move(lane->chunk));
+            lane->chunk = AcquireChunk();
+            return;
+        }
+        full_chunks.push_back(std::move(record_chunk));
+        record_chunk = AcquireChunk();
+    }
+    static inline thread_local LaneStream* lane_stream = nullptr; ///< sotcport: see BeginLane
 
 private:
     const Instance& instance;

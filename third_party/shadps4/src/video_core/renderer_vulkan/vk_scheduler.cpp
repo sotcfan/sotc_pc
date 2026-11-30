@@ -48,16 +48,21 @@ Scheduler::~Scheduler() {
 }
 
 void Scheduler::BeginRendering(const RenderState& new_state) {
-    CheckOwner(); // TEMP (two-stage draw pipeline)
-    if (is_rendering && render_state == new_state) {
+    // sotcport (draw lanes): a lane's own render pass state.
+    bool& rendering = lane_stream ? lane_stream->is_rendering : is_rendering;
+    RenderState& current = lane_stream ? lane_stream->render_state : render_state;
+    if (!lane_stream) {
+        CheckOwner(); // TEMP (two-stage draw pipeline)
+    }
+    if (rendering && current == new_state) {
         return;
     }
     EndRendering();
-    is_rendering = true;
-    render_state = new_state;
+    rendering = true;
+    current = new_state;
 
     // sotcport: built and recorded from a copy of the state (threaded recording).
-    Record([state = render_state](vk::CommandBuffer cmdbuf) {
+    Record([state = current](vk::CommandBuffer cmdbuf) {
         std::array<vk::RenderingAttachmentInfo, 8> color_attachments;
         for (u32 i = 0; i < state.num_color_attachments; ++i) {
             const auto& cb = state.color_attachments[i];
@@ -107,11 +112,14 @@ void Scheduler::BeginRendering(const RenderState& new_state) {
 }
 
 void Scheduler::EndRendering() {
-    CheckOwner(); // TEMP (two-stage draw pipeline)
-    if (!is_rendering) {
+    bool& rendering = lane_stream ? lane_stream->is_rendering : is_rendering; // sotcport
+    if (!lane_stream) {
+        CheckOwner(); // TEMP (two-stage draw pipeline)
+    }
+    if (!rendering) {
         return;
     }
-    is_rendering = false;
+    rendering = false;
     perf::Add(perf::RenderingEnd, 0); // sotcport TEMP
     Record([](vk::CommandBuffer cmdbuf) { cmdbuf.endRendering(); });
 }
@@ -159,6 +167,9 @@ std::unique_ptr<RecordChunk> Scheduler::AcquireChunk() {
 }
 
 void Scheduler::KickRecording(bool force) {
+    if (lane_stream) { // sotcport (draw lanes): stage B hands the lane's commands on
+        return;
+    }
     CheckOwner(); // TEMP (two-stage draw pipeline)
     if (!recording_threaded) {
         return;
@@ -191,6 +202,58 @@ void Scheduler::KickRecording(bool force) {
     }
     if (!record_chunk) {
         record_chunk = AcquireChunk();
+    }
+}
+
+void Scheduler::BeginLane(LaneStream& lane) {
+    ASSERT(recording_threaded && !lane_stream);
+    if (!lane.chunk) {
+        lane.chunk = AcquireChunk();
+    }
+    lane.serial = 0;
+    lane.render_state = render_state;
+    lane.is_rendering = is_rendering;
+    // The values stage B has (they only matter where this lane's first draw sets nothing: a
+    // test it leaves off), all committed again by that first draw.
+    lane.dynamic_state = dynamic_state;
+    lane.dynamic_state.Invalidate();
+    lane_stream = &lane;
+}
+
+void Scheduler::AppendLane(LaneStream& lane) {
+    CheckOwner(); // TEMP (two-stage draw pipeline)
+    ASSERT(!lane_stream && recording_threaded && !direct_mode);
+    if (!record_chunk->Empty()) {
+        full_chunks.push_back(std::move(record_chunk));
+    }
+    for (auto& chunk : lane.full) {
+        full_chunks.push_back(std::move(chunk));
+    }
+    lane.full.clear();
+    if (!lane.chunk->Empty()) {
+        full_chunks.push_back(std::move(lane.chunk));
+        lane.chunk = AcquireChunk();
+    }
+    if (!record_chunk) {
+        record_chunk = AcquireChunk();
+    }
+    record_serial += lane.serial + 1;
+    is_rendering = lane.is_rendering;
+    render_state = lane.render_state;
+    // What the GPU has once the lane's commands ran (each of its draws committed its changes).
+    dynamic_state = lane.dynamic_state;
+    dynamic_state.ClearDirty();
+}
+
+void Scheduler::DiscardLane(LaneStream& lane) {
+    for (auto& chunk : lane.full) {
+        chunk->Discard();
+        std::scoped_lock lk{recorder_mutex};
+        free_chunks.push_back(std::move(chunk));
+    }
+    lane.full.clear();
+    if (lane.chunk) {
+        lane.chunk->Discard();
     }
 }
 

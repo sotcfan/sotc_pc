@@ -50,6 +50,31 @@ public:
         wake.notify_one();
     }
 
+    /// sotcport (draw lanes): stage B calls it before each packet with the published range
+    /// [at, available); it returns the ring position up to which it ran packets itself (`at`
+    /// when it ran none, and stage B runs the packet at `at` as usual).
+    using BatchHandler = u64 (*)(void* context, DrawPipe& pipe, u64 at, u64 available);
+    void SetBatchHandler(BatchHandler batch) {
+        batch_handler = batch;
+    }
+
+    /// sotcport (draw lanes), stage B: the packet at ring position `at` (stepping over a wrap
+    /// marker there) and the position after it. Only for positions below the published head.
+    struct PacketView {
+        const u8* data;
+        u32 size;
+        u64 at;   ///< its position (past a wrap marker at the position asked for)
+        u64 next; ///< the position after it
+    };
+    [[nodiscard]] PacketView PacketAt(u64 at) const {
+        auto* header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
+        if (header->size == 0) {
+            at += Capacity - at % Capacity;
+            header = reinterpret_cast<const Header*>(ring.get() + at % Capacity);
+        }
+        return {reinterpret_cast<const u8*>(header + 1), header->payload, at, at + header->size};
+    }
+
     /// True on the draw recording thread.
     [[nodiscard]] static bool OnStageB() noexcept {
         return on_stage_b;
@@ -274,6 +299,16 @@ private:
                 continue;
             }
             const u64 start = __rdtsc();
+            if (batch_handler) {
+                // sotcport (draw lanes): a run of draws recorded on several threads.
+                const u64 next = batch_handler(context, *this, at, available);
+                if (next != at) {
+                    busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
+                    at = next;
+                    consumed.store(at, std::memory_order_release);
+                    continue;
+                }
+            }
             handler(context, reinterpret_cast<const u8*>(header + 1), header->payload);
             busy_cycles.fetch_add(__rdtsc() - start, std::memory_order_relaxed);
             at += header->size;
@@ -321,6 +356,7 @@ private:
     static inline thread_local bool on_stage_b = false;
     Handler handler;
     void* context;
+    BatchHandler batch_handler = nullptr; ///< sotcport: see SetBatchHandler
     std::unique_ptr<u8[]> ring;
     u64 head = 0; ///< stage A's write position
     u32 pending_size = 0;

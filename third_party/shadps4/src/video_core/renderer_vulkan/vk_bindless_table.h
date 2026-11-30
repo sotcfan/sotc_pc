@@ -94,6 +94,15 @@ struct BindlessEntries {
 
     /// The entry of `view` in `image_layout`, made on first use.
     u32 Get(vk::ImageView view, vk::ImageLayout image_layout);
+    /// sotcport (draw lanes): the entry for `image_layout` if it was made already, else ~0u.
+    [[nodiscard]] u32 Peek(vk::ImageLayout image_layout) const {
+        for (u32 i = 0; i < count && i < entries.size(); ++i) {
+            if (entries[i].layout == image_layout) {
+                return entries[i].index;
+            }
+        }
+        return ~0u;
+    }
 
 private:
     void ReleaseAll();

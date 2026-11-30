@@ -83,6 +83,27 @@ public:
     bool IsBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
                           bool check_read_access = false, bool guest = false);
 
+    /// sotcport (draw lanes): IsBufferAccessed for a read (no check of other reads), changing
+    /// nothing: safe on several threads while stage B waits.
+    [[nodiscard]] bool PeekBufferAccessed(const VideoCore::Buffer* handle, u64 offset, u64 size,
+                                          bool guest) const {
+        for (u32 i = 0; i < num_resources; ++i) {
+            const auto& entry = resources[i];
+            if (entry.handle == handle) {
+                const u64 end = offset + size;
+                return entry.write_ranges.Overlaps(offset, end) ||
+                       (!guest && entry.guest_write_ranges.Overlaps(offset, end));
+            }
+        }
+        return false;
+    }
+    /// sotcport (draw lanes): what AccessBuffer does for game shaders' reads under
+    /// SOTC_BATCH_SYNC, once for all the reads of a lane's draws.
+    void NoteUntrackedGuestReads(vk::PipelineStageFlags2 stage) {
+        memory_barrier.srcStageMask |= stage;
+        untracked_guest_reads = true;
+    }
+
     /// sotcport: whether a game shader wrote a buffer since the last barrier. On the PS4 the GPU
     /// starts a dispatch or draw without waiting for the ones before it: a game that needs their
     /// results waits for them itself (ACQUIRE_MEM, WAIT_REG_MEM on an end-of-pipe label...).

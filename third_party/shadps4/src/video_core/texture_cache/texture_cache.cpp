@@ -1027,6 +1027,17 @@ vk::Sampler TextureCache::GetSampler(const AmdGpu::Sampler& sharp,
     return sampler.Handle();
 }
 
+Sampler* TextureCache::PeekSampler(const AmdGpu::Sampler& sharp, bool is_depth) {
+    // sotcport (draw lanes): GetSampler's lookup, for a sampler already made.
+    const u64 hash = HashCombine(XXH3_64bits(&sharp, sizeof(sharp)), is_depth);
+    const auto it = samplers.find(hash);
+    return it == samplers.end() ? nullptr : &slot_samplers[it->second];
+}
+
+void TextureCache::TouchSampler(Sampler& sampler) {
+    sampler_lru_cache.Touch(sampler, gc_tick);
+}
+
 void TextureCache::RegisterImage(ImageId image_id) {
     Image& image = slot_images[image_id];
     ASSERT_MSG(False(image.flags & ImageFlagBits::Registered),

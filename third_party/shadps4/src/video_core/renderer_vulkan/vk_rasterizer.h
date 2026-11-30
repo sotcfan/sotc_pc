@@ -3,12 +3,14 @@
 
 #pragma once
 
+#include <bitset>
 #include <deque>
 #include <functional>
 #include <optional>
 #include "common/recursive_lock.h"
 #include "common/shared_first_mutex.h"
 #include "common/unique_function.h"
+#include "video_core/amdgpu/regs.h"
 #include "video_core/buffer_cache/buffer_cache.h"
 #include "video_core/page_manager.h"
 #include "video_core/renderer_vulkan/vk_fsr.h"
@@ -35,6 +37,7 @@ namespace Vulkan {
 class GraphicsPipeline;
 class Runtime;
 class DrawPipe;
+class DrawLanes;
 
 class Rasterizer {
 public:
@@ -321,6 +324,18 @@ private:
     // the draw being recorded; everywhere else, the command processor's live state.
     struct StageState;
     static inline thread_local const StageState* stage_state = nullptr;
+    /// sotcport: what ApplyPacket found in a packet.
+    struct AppliedPacket {
+        PacketKind kind;
+        const IndirectDraw* indirect;  ///< indirect draws and dispatches
+        const AmdGpu::Regs* verify;    ///< SOTC_PIPE_VERIFY: the live register file
+        bool regs_changed;             ///< a register (or target extent) changed its value
+    };
+    /// `written`: if given, the register blocks the packet writes are marked there (all of
+    /// them for a full register file or a reset).
+    using BlockSet = std::bitset<AmdGpu::RegDirty::NumBlocks>;
+    static AppliedPacket ApplyPacket(StageState& state, const u8* data, u32 size,
+                                     BlockSet* written = nullptr);
     const AmdGpu::Regs& GpuRegs() const noexcept;
     const AmdGpu::ComputeProgram& CsRegs() const noexcept;
     const std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS>& CbExtents() const noexcept;
@@ -471,6 +486,24 @@ private:
 
     bool attachment_feedback_loop{};
     bool needs_barrier{};
+
+    // sotcport (draw lanes, vk_draw_lanes.h): runs of read-only draws recorded on several
+    // threads. SOTC_DRAW_LANES=<threads>, with the two-stage draw pipeline.
+    friend class DrawLanes;
+    std::unique_ptr<DrawLanes> draw_lanes;
+    /// The render targets of the last draw stage B recorded in full, while it still renders to
+    /// them: the lanes record draws whose target registers are the same (no render pass of their
+    /// own, see DrawLanes::TargetSignature). Stage B only.
+    struct LaneTargets {
+        bool valid = false;
+        RenderState state{};
+        std::array<VideoCore::ImageId, AmdGpu::NUM_COLOR_BUFFERS> color{};
+        VideoCore::ImageId depth{};
+        u64 generation = 0; ///< TextureCache::RegistryGeneration when noted
+        std::vector<u32> signature;
+    };
+    LaneTargets lane_targets;
+    void NoteLaneTargets(const GraphicsPipeline* pipeline, const RenderState& state);
 
     // sotcport (two-stage draw pipeline).
     std::unique_ptr<DrawPipe> draw_pipe;

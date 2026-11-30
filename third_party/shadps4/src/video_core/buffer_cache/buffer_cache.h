@@ -9,6 +9,7 @@
 #include <condition_variable>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <thread>
 #include <vector>
@@ -112,6 +113,12 @@ public:
     /// stop counting as GPU-modified. Waits for asynchronous readbacks still bringing older
     /// bytes back there. GPU command thread, with nothing queued for stage B that writes there.
     void ForgetGpuWrites(VAddr addr, u64 size);
+
+    /// sotcport (draw lanes): what ObtainBuffer gives for a read-only buffer that needs nothing
+    /// done (resident, and for a texel buffer, known to lie on no image), changing nothing;
+    /// nothing when it would have work to do. Safe on several threads while stage B waits.
+    [[nodiscard]] std::optional<std::pair<const Buffer*, u64>> TryObtainResidentRead(
+        VAddr device_addr, u32 size, bool is_texel_buffer) const;
 
     /// Attempts to obtain a buffer without modifying the cache contents.
     [[nodiscard]] std::pair<const Buffer*, u64> ObtainBufferForImage(VAddr device_addr, u32 size);
@@ -331,6 +338,18 @@ private:
         }
     };
     IntervalList<Backing> resident_ranges;
+
+    /// sotcport: texel buffer ranges found on no image or metadata surface, while the texture
+    /// cache's registry stays the same (see ObtainBuffer). Written by stage B only.
+    struct NoImage {
+        VAddr address;
+        u32 size;
+        u64 generation;
+    };
+    std::array<NoImage, 256> no_image_ranges{};
+    static size_t NoImageSlot(VAddr address) {
+        return ((address >> 4) * 0x9E3779B97F4A7C15ull) >> 56;
+    }
 
     u32 arena_memory_type_index{};
     u32 block_size{};

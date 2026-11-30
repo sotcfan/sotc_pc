@@ -493,13 +493,9 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
         // their address (SOTC_BDA_FORMATTED) come here for every draw, and almost none lie on
         // an image: remember the ranges found without one while the texture cache's registry
         // stays the same.
-        struct NoImage {
-            VAddr address;
-            u32 size;
-            u64 generation;
-        };
-        static thread_local std::array<NoImage, 256> no_image{};
-        auto& known = no_image[((device_addr >> 4) * 0x9E3779B97F4A7C15ull) >> 56];
+        // sotcport (draw lanes): kept in the cache, not per thread: the lanes look here too
+        // (TryObtainResidentRead), and only stage B writes it.
+        auto& known = no_image_ranges[NoImageSlot(device_addr)];
         const u64 generation = texture_cache.RegistryGeneration();
         if (known.address == device_addr && known.size == size &&
             known.generation == generation) {
@@ -541,6 +537,55 @@ std::pair<const Buffer*, u64> BufferCache::ObtainBuffer(VAddr device_addr, u32 s
     }
     SynchronizeMemory(arena, device_addr, size, is_written && !shadowed, is_texel_buffer);
     return {arena, arena->Offset(device_addr)};
+}
+
+std::optional<std::pair<const Buffer*, u64>> BufferCache::TryObtainResidentRead(
+    VAddr device_addr, u32 size, bool is_texel_buffer) const {
+    // sotcport (draw lanes): ObtainBuffer's path for a read-only buffer under SOTC_BATCH_READS,
+    // for a lane thread: nothing is changed, and anything that path would have to do (an arena to
+    // create, blocks to make resident, an image's memory to copy into a texel buffer) is left to
+    // stage B by answering nothing. Stage B does not run meanwhile (see DrawLanes).
+    if (!BatchReads()) {
+        return std::nullopt;
+    }
+    const u64 first_block = device_addr >> block_shift;
+    const u64 last_block = (device_addr + size - 1) >> block_shift;
+    const u64 first_page = first_block >> blocks_per_arena_page_shift;
+    const u64 last_page = last_block >> blocks_per_arena_page_shift;
+    if (last_page - first_page > 1) {
+        return std::nullopt;
+    }
+    const Buffer* arena = address_space[first_page];
+    if (!arena || address_space[last_page] != arena) {
+        return std::nullopt;
+    }
+    // Residency only grows: a range found resident stays so (as in EnsureResident).
+    struct KnownResident {
+        u64 first = ~u64{0};
+        u64 last = 0;
+    };
+    static thread_local std::array<KnownResident, 1024> known{};
+    auto& hint = known[(first_block * 0x9E3779B97F4A7C15ull) >> 54];
+    if (!(hint.first <= first_block && last_block <= hint.last)) {
+        bool gap = false;
+        resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64, u64) { gap = true; });
+        if (gap) {
+            return std::nullopt;
+        }
+        hint = {first_block, last_block};
+    }
+    if (is_texel_buffer) {
+        // ObtainBuffer's lookups for it only read the texture cache (and stage B, which writes
+        // it, is waiting); the range found clear is not kept from here (stage B's table).
+        const auto& entry = no_image_ranges[NoImageSlot(device_addr)];
+        if ((entry.address != device_addr || entry.size != size ||
+             entry.generation != texture_cache.RegistryGeneration()) &&
+            (texture_cache.IsMeta(device_addr) ||
+             texture_cache.FindImageFromRange(device_addr, size))) {
+            return std::nullopt;
+        }
+    }
+    return std::pair{arena, arena->Offset(device_addr)};
 }
 
 std::pair<const Buffer*, u64> BufferCache::ObtainBufferForImage(VAddr device_addr, u32 size) {

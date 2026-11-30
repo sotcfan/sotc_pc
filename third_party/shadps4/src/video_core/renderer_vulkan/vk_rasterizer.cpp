@@ -16,13 +16,16 @@
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_pipeline_cache.h"
 #include "video_core/renderer_vulkan/vk_rasterizer.h"
+#include "video_core/renderer_vulkan/vk_rasterizer_internal.h"
 #include "video_core/renderer_vulkan/vk_draw_pipe.h"
+#include "video_core/renderer_vulkan/vk_draw_lanes.h"
 #include "video_core/renderer_vulkan/vk_runtime.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_shader_hle.h"
 #include "video_core/texture_cache/image_view.h"
 #include "video_core/texture_cache/texture_cache.h"
 #include <unordered_set>
+#include <dlfcn.h>
 #include <xxhash.h>
 #include "perf_temp.h" // sotcport TEMP
 #include "diag/toggles.h" // sotcport: F7 diagnostics
@@ -30,17 +33,6 @@
 #include "shader_recompiler/ir/passes/srt.h"
 
 namespace Vulkan {
-
-static Shader::PushData MakeUserData(const AmdGpu::Regs& regs) {
-    // TODO(roamic): Add support for multiple viewports and geometry shaders when ViewportIndex
-    // is encountered and implemented in the recompiler.
-    Shader::PushData push_data{};
-    push_data.xoffset = regs.viewport_control.xoffset_enable ? regs.viewports[0].xoffset : 0.f;
-    push_data.xscale = regs.viewport_control.xscale_enable ? regs.viewports[0].xscale : 1.f;
-    push_data.yoffset = regs.viewport_control.yoffset_enable ? regs.viewports[0].yoffset : 0.f;
-    push_data.yscale = regs.viewport_control.yscale_enable ? regs.viewports[0].yscale : 1.f;
-    return push_data;
-}
 
 namespace {
 
@@ -148,24 +140,7 @@ using ImageDesc = VideoCore::TextureCache::ImageDesc;
 
 // sotcport: also keeps the image FindImage found for the description (see FindTexture below):
 // valid while the texture cache's registry stays the same (TextureCache::RegistryGeneration).
-struct ImageDescEntry {
-    AmdGpu::Image sharp;
-    u8 flags;
-    bool valid;
-    ImageDesc desc;
-    u64 found_generation = ~u64{0};
-    /// sotcport: TextureCache::RangeSignature of found_desc's memory when found: with another
-    /// registry generation the result still holds while the signature is the same (the game
-    /// registers or frees some image almost every frame, and every kept result expired then).
-    u64 found_signature = 0;
-    VideoCore::ImageId found_image{};
-    ImageDesc found_desc; ///< desc as FindImage left it (overlaps adjust the view)
-    /// sotcport: the view FindTexture gave for found_image and found_desc, while that image has
-    /// the backing it had then (a new backing has views of its own). Views live as long as their
-    /// image, and the image as long as found_generation is current.
-    VideoCore::ImageView* found_view = nullptr;
-    const void* view_backing = nullptr;
-};
+using detail::ImageDescEntry;
 
 ImageDescEntry* CachedImageEntry(const AmdGpu::Image& sharp, const Shader::ImageResource& resource) {
     // A 2-way set-associative table of 4096 with a cheaper multiplicative hash (bbport step 4)
@@ -173,7 +148,7 @@ ImageDescEntry* CachedImageEntry(const AmdGpu::Image& sharp, const Shader::Image
     // T# hash is cheap and the bigger table costs more in cache misses.
     // sotcport: 4096 since the game binds ~6,300 textures a frame (1024 missed ~7% on
     // collisions, 2026-10-23).
-    static std::array<ImageDescEntry, 4096> cache{};
+    auto& cache = detail::g_image_desc_cache;
     // SOTC_NO_IMAGE_DESC_CACHE=1 builds every description again (diagnostics).
     static const bool disabled = std::getenv("SOTC_NO_IMAGE_DESC_CACHE") != nullptr;
     if (disabled) {
@@ -221,13 +196,41 @@ const ImageDesc& CachedImageDesc(const AmdGpu::Image& sharp, const Shader::Image
 
 } // Anonymous namespace
 
+namespace detail {
 
-struct Rasterizer::StageState {
-    AmdGpu::Regs regs;
-    std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> cb_extent;
-    AmdGpu::CbDbExtent db_extent;
-    AmdGpu::ComputeProgram cs_program;
-};
+std::array<ImageDescEntry, 4096> g_image_desc_cache{};
+
+const ImageDescEntry* PeekImageEntry(const AmdGpu::Image& sharp,
+                                     const Shader::ImageResource& resource) {
+    // sotcport (draw lanes): CachedImageEntry's lookup, changing nothing.
+    static const bool disabled = std::getenv("SOTC_NO_IMAGE_DESC_CACHE") != nullptr;
+    if (disabled) {
+        return nullptr;
+    }
+    const u8 flags = u8(resource.is_depth) | u8(resource.is_written) << 1 |
+                     u8(resource.is_array) << 2;
+    const u64 hash = XXH3_64bits(&sharp, sizeof(sharp)) + flags;
+    const ImageDescEntry& entry = g_image_desc_cache[hash % g_image_desc_cache.size()];
+    if (!entry.valid || entry.flags != flags ||
+        std::memcmp(&entry.sharp, &sharp, sizeof(sharp)) != 0) {
+        return nullptr;
+    }
+    return &entry;
+}
+
+bool EntryCurrentPeek(const ImageDescEntry& entry, const VideoCore::TextureCache& texture_cache) {
+    // sotcport (draw lanes): EntryCurrent without bringing found_generation up to date.
+    if (entry.found_generation == texture_cache.RegistryGeneration()) {
+        return true;
+    }
+    return entry.found_generation != ~u64{0} &&
+           entry.found_signature == texture_cache.RangeSignature(entry.found_desc.info.guest_address,
+                                                                  entry.found_desc.info.guest_size);
+}
+
+} // namespace detail
+
+
 
 const AmdGpu::Regs& Rasterizer::GpuRegs() const noexcept {
     return stage_state ? stage_state->regs : liverpool->regs;
@@ -274,13 +277,98 @@ Rasterizer::Rasterizer(const Instance& instance_, Scheduler& scheduler_, Runtime
         liverpool->pipe_owns_dirty = true;
         draw_pipe = std::make_unique<DrawPipe>(&Rasterizer::RunPacket, this);
         LOG_INFO(Render_Vulkan, "two-stage draw pipeline on");
+        // sotcport: SOTC_DRAW_LANES=<threads> (vk_draw_lanes.h). The lanes bind buffers from
+        // the arenas as batch sync keeps them, and record deferred commands only.
+        const char* lanes_env = std::getenv("SOTC_DRAW_LANES");
+        const int num_lanes = lanes_env ? std::atoi(lanes_env) : 0;
+        if (num_lanes > 0) {
+            if (VideoCore::BufferCache::BatchReads() && scheduler.IsRecordingDeferred()) {
+                draw_lanes = std::make_unique<DrawLanes>(*this, static_cast<u32>(num_lanes));
+                draw_pipe->SetBatchHandler(&DrawLanes::Batch);
+            } else {
+                LOG_WARNING(Render_Vulkan, "SOTC_DRAW_LANES needs SOTC_BATCH_SYNC=1, "
+                                           "SOTC_BATCH_READS=1 and threaded recording: off");
+            }
+        }
     }
 }
 
 Rasterizer::~Rasterizer() {
     // The draw recording thread uses everything below: stop it first.
     draw_pipe.reset();
+    draw_lanes.reset();
 }
+
+void Rasterizer::NoteLaneTargets(const GraphicsPipeline* pipeline, const RenderState& state) {
+    // sotcport (draw lanes): the render pass a run of draws after this one may continue in.
+    auto& targets = lane_targets;
+    targets.valid = !attachment_feedback_loop && !fsr_display_target;
+    if (!targets.valid) {
+        return;
+    }
+    targets.state = state;
+    targets.generation = texture_cache.RegistryGeneration();
+    const u32 num_slots = std::bit_width(pipeline->GetGraphicsKey().mrt_mask);
+    for (u32 cb = 0; cb < targets.color.size(); ++cb) {
+        targets.color[cb] = cb < num_slots ? cb_descs[cb].image_id : VideoCore::ImageId{};
+    }
+    targets.depth = db_desc.image_id;
+    DrawLanes::TargetSignature(GpuRegs(), CbExtents(), DbExtent(), *pipeline, targets.signature);
+}
+
+namespace {
+
+// sotcport (diagnostics, SOTC_B_PROFILE=1): stage B's time per kind of packet and per path
+// (full binding, memo, chained), and per task function (offsets in the executable, for
+// addr2line), every 5 s in the log. Chose what to make faster from it (2026-11-29).
+struct BProfile {
+    const bool on = std::getenv("SOTC_B_PROFILE") != nullptr;
+    enum Kind { Task, Draw, DrawChain, DrawMemo, DrawFull, Indirect, IndirectChain, IndirectMemo,
+                IndirectFull, Dispatch, DispatchMemo, DispatchIndirect, Count };
+    static constexpr const char* names[] = {"task", "draw ?", "draw chained", "draw memo",
+        "draw full", "indirect ?", "indirect chained", "indirect memo", "indirect full",
+        "dispatch", "dispatch memo", "dispatch indirect"};
+    std::array<u64, Count> count{}, cycles{};
+    // Tasks by function (TaskFn address): count, cycles.
+    std::unordered_map<const void*, std::pair<u64, u64>> tasks;
+    u64 last_tsc = __rdtsc();
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+    const uintptr_t base = [] {
+        Dl_info info{};
+        dladdr(reinterpret_cast<const void*>(&MakeUserData), &info);
+        return reinterpret_cast<uintptr_t>(info.dli_fbase);
+    }();
+    void Report() {
+        const auto now = std::chrono::steady_clock::now();
+        if (now - last < std::chrono::seconds(5)) return;
+        const double s = std::chrono::duration<double>(now - last).count();
+        const u64 tsc = __rdtsc();
+        const double per_ms = (tsc - last_tsc) / (s * 1e3);
+        std::string out;
+        double total = 0;
+        for (u32 i = 0; i < Count; ++i) {
+            if (!count[i]) continue;
+            const double ms = cycles[i] / per_ms / s;
+            total += ms;
+            out += fmt::format(" | {} {:.0f}/s {:.1f}ms/s {:.2f}us", names[i], count[i] / s, ms,
+                               cycles[i] / per_ms * 1e3 / count[i]);
+        }
+        LOG_INFO(Render, "B profile: {:.1f} ms/s{}", total, out);
+        std::vector<std::pair<const void*, std::pair<u64, u64>>> sorted(tasks.begin(), tasks.end());
+        std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second.second > b.second.second; });
+        std::string top;
+        for (size_t i = 0; i < std::min<size_t>(sorted.size(), 8); ++i) {
+            top += fmt::format(" | {:#x} {:.0f}/s {:.1f}ms/s", reinterpret_cast<uintptr_t>(sorted[i].first) - base,
+                               sorted[i].second.first / s, sorted[i].second.second / per_ms / s);
+        }
+        LOG_INFO(Render, "B profile tasks (offsets in the executable):{}", top);
+        tasks.clear();
+        count = {}; cycles = {}; last = now; last_tsc = tsc;
+    }
+} g_bprof;
+bool g_prof_memo_hit = false; // SOTC_B_PROFILE: BindResources reused the memo
+bool g_prof_chained = false;  // SOTC_B_PROFILE: TryChainIndirectDraw recorded the draw
+} // namespace
 
 bool Rasterizer::FilterDraw() {
     const auto& regs = GpuRegs();
@@ -415,21 +503,6 @@ void Rasterizer::PrepareRenderState(const GraphicsPipeline* pipeline) {
     } else {
         db_desc.image_id = {};
     }
-}
-
-static std::pair<u32, u32> GetDrawOffsets(const AmdGpu::Regs& regs, const Shader::Info& info,
-                                          const Shader::Gcn::FetchShaderData& fetch_shader) {
-    u32 vertex_offset = regs.index_offset;
-    u32 instance_offset = 0;
-    if (!fetch_shader.Empty()) {
-        if (vertex_offset == 0 && fetch_shader.vertex_offset_sgpr != -1) {
-            vertex_offset = info.UserData()[fetch_shader.vertex_offset_sgpr];
-        }
-        if (fetch_shader.instance_offset_sgpr != -1) {
-            instance_offset = info.UserData()[fetch_shader.instance_offset_sgpr];
-        }
-    }
-    return {vertex_offset, instance_offset};
 }
 
 void Rasterizer::EliminateFastClear() {
@@ -572,6 +645,9 @@ void Rasterizer::DrawRecord(const GraphicsPipeline* pipeline, bool is_indexed, u
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
+    if (draw_lanes && DrawPipe::OnStageB()) {
+        NoteLaneTargets(pipeline, state); // sotcport (draw lanes)
+    }
 
     const auto& vs_info = pipeline->GetStage(Shader::SwStage::Vertex);
     const auto& fetch_shader = pipeline->GetFetchShader();
@@ -705,6 +781,9 @@ void Rasterizer::DrawIndirectRecord(const GraphicsPipeline* pipeline, bool is_in
     pipeline->BindResources(set_writes, push_data);
     UpdateDynamicState(pipeline, is_indexed);
     scheduler.BeginRendering(state);
+    if (draw_lanes && DrawPipe::OnStageB()) {
+        NoteLaneTargets(pipeline, state); // sotcport (draw lanes)
+    }
 
     if (is_indexed) {
         ASSERT(sizeof(VkDrawIndexedIndirectCommand) == stride);
@@ -832,6 +911,7 @@ bool Rasterizer::TryChainIndirectDraw(const GraphicsPipeline* pipeline, bool is_
         }
     });
     DebugState.IncDrawCall();
+    g_prof_chained = true; // sotcport: SOTC_B_PROFILE
     chain.packet = bind_packet;
     chain.record_serial = scheduler.RecordSerial();
     chain.args_end = args + size;
@@ -1220,54 +1300,7 @@ void Rasterizer::DispatchIndirectRecord(const ComputePipeline* pipeline, VAddr a
 //   IndirectDraw                                       indirect draws and dispatches only
 //   Regs                                               verification packets only
 // A task (PacketKind::Task, events run in stream order) is a TaskHeader and its payload instead.
-
-namespace {
-
-struct PacketHeader {
-    u32 kind;
-    u8 is_indexed;
-    u8 regs_reset;  ///< ClearState since the last packet: defaults before the blocks
-    u8 full_regs;   ///< the whole register file follows the header (first packet)
-    u8 verify;      ///< the live register file is appended for comparison
-    u8 shadowed;    ///< sotcport: a dispatch whose writes the CPU computed (ShadowCopyShader)
-    u8 game_sync;   ///< sotcport: the game synchronized since the last packet (GuestWritesPending)
-    const void* pipeline;
-    u32 index_offset;
-    u16 num_blocks;
-    u16 num_stages;
-    std::array<AmdGpu::CbDbExtent, AmdGpu::NUM_COLOR_BUFFERS> cb_extent;
-    AmdGpu::CbDbExtent db_extent;
-};
-
-/// A PacketKind::Task packet: the header, then the payload (copied).
-struct TaskHeader {
-    u32 kind;
-    u32 payload_size;
-    void* run; ///< Rasterizer::TaskFn
-};
-
-struct PacketStage {
-    const Shader::Info* info;
-    VAddr pgm_base;
-    u32 ud_size;
-    u32 flat_size;
-    u32 num_patches; ///< sotcport: Shader::Info::SrtPatch entries after the user data
-    u32 pad;
-};
-
-constexpr u32 AlignPacket(u32 size) {
-    return (size + 7) & ~7u;
-}
-
-u32 PipeVerifyInterval() {
-    static const u32 interval = [] {
-        const char* env = std::getenv("SOTC_PIPE_VERIFY");
-        return env ? static_cast<u32>(std::strtoul(env, nullptr, 10)) : 0u;
-    }();
-    return interval;
-}
-
-} // namespace
+// The structs are in vk_rasterizer_internal.h (the draw lanes read packets too).
 
 bool Rasterizer::OnStageA() const {
     return std::this_thread::get_id() == liverpool->GetGpuCommandProcessorThread();
@@ -1912,23 +1945,17 @@ bool Rasterizer::PendingFenceMeets(const AmdGpu::PM4CmdWaitRegMem& wait) {
     return false;
 }
 
-void Rasterizer::RunPacket(void* context, const u8* data, u32 size) {
-    auto& self = *static_cast<Rasterizer*>(context);
-    ++self.bind_packet; // sotcport: see BindMemo
-    if (reinterpret_cast<const TaskHeader*>(data)->kind == static_cast<u32>(PacketKind::Task)) {
-        const auto& task = *reinterpret_cast<const TaskHeader*>(data);
-        Scheduler::pipe_busy.store(&self.scheduler, std::memory_order_relaxed); // TEMP
-        self.scheduler.PopPendingOperations();
-        reinterpret_cast<TaskFn>(task.run)(self, data + sizeof(TaskHeader));
-        Scheduler::pipe_busy.store(nullptr, std::memory_order_relaxed); // TEMP
-        return;
-    }
-    auto& state = *self.pipe_state;
+Rasterizer::AppliedPacket Rasterizer::ApplyPacket(StageState& state, const u8* data, u32 size,
+                                                   BlockSet* written) {
+    // sotcport: the register writes of a packet onto `state`, and the packet's shader stages
+    // as the calling thread's user data snapshots (Shader::Info::ud_snapshots). Stage B for every
+    // packet it runs; a draw lane for the packets it records or skips over (vk_draw_lanes.cpp).
+    // Applying a packet twice leaves the same state (each block is overwritten as a whole).
     const auto& header = *reinterpret_cast<const PacketHeader*>(data);
+    AppliedPacket out{};
+    out.kind = static_cast<PacketKind>(header.kind);
+    out.regs_changed = header.full_regs || header.regs_reset;
     const u8* in = data + sizeof(PacketHeader);
-    // sotcport: whether a register's value changes (blocks are sent when written, often with
-    // the same values again): see TryChainIndirectDraw.
-    self.packet_regs_changed = header.full_regs || header.regs_reset;
     if (header.full_regs) {
         std::memcpy(&state.regs, in, sizeof(AmdGpu::Regs));
         in += sizeof(AmdGpu::Regs);
@@ -1938,11 +1965,17 @@ void Rasterizer::RunPacket(void* context, const u8* data, u32 size) {
     }
     const auto* blocks = reinterpret_cast<const u16*>(in);
     in += AlignPacket(header.num_blocks * sizeof(u16));
+    if (written && (header.full_regs || header.regs_reset)) {
+        written->set();
+    }
     for (u32 i = 0; i < header.num_blocks; ++i) {
+        if (written) {
+            written->set(blocks[i]);
+        }
         u32* const block = state.regs.reg_array.data() + blocks[i] * AmdGpu::RegDirty::BlockWords;
         constexpr u32 block_bytes = AmdGpu::RegDirty::BlockWords * sizeof(u32);
-        if (!self.packet_regs_changed && std::memcmp(block, in, block_bytes) != 0) {
-            self.packet_regs_changed = true;
+        if (!out.regs_changed && std::memcmp(block, in, block_bytes) != 0) {
+            out.regs_changed = true;
         }
         std::memcpy(block, in, block_bytes);
         in += block_bytes;
@@ -1962,21 +1995,71 @@ void Rasterizer::RunPacket(void* context, const u8* data, u32 size) {
                                          {patches, stage.num_patches}};
     }
     Shader::Info::num_ud_snapshots = header.num_stages;
-    const auto kind = static_cast<PacketKind>(header.kind);
-    if (kind == PacketKind::Dispatch || kind == PacketKind::DispatchIndirect) {
+    if (out.kind == PacketKind::Dispatch || out.kind == PacketKind::DispatchIndirect) {
         std::memcpy(&state.cs_program, in, sizeof(AmdGpu::ComputeProgram));
         in += AlignPacket(sizeof(AmdGpu::ComputeProgram));
     }
-    const IndirectDraw* indirect = nullptr;
-    if (kind == PacketKind::DrawIndirect || kind == PacketKind::DispatchIndirect) {
-        indirect = reinterpret_cast<const IndirectDraw*>(in);
+    if (out.kind == PacketKind::DrawIndirect || out.kind == PacketKind::DispatchIndirect) {
+        out.indirect = reinterpret_cast<const IndirectDraw*>(in);
         in += AlignPacket(sizeof(IndirectDraw));
     }
     if (header.verify) {
+        out.verify = reinterpret_cast<const AmdGpu::Regs*>(in);
+        in += sizeof(AmdGpu::Regs);
+    }
+    ASSERT(static_cast<u32>(in - data) == size);
+    // sotcport: the target extents found by the command processor count as registers here.
+    if (!out.regs_changed &&
+        (std::memcmp(&state.cb_extent, &header.cb_extent, sizeof(state.cb_extent)) != 0 ||
+         std::memcmp(&state.db_extent, &header.db_extent, sizeof(state.db_extent)) != 0)) {
+        out.regs_changed = true;
+    }
+    state.cb_extent = header.cb_extent;
+    state.db_extent = header.db_extent;
+    return out;
+}
+
+void Rasterizer::RunPacket(void* context, const u8* data, u32 size) {
+    auto& self = *static_cast<Rasterizer*>(context);
+    ++self.bind_packet; // sotcport: see BindMemo
+    const u64 prof_start = g_bprof.on ? __rdtsc() : 0; // sotcport: SOTC_B_PROFILE
+    if (reinterpret_cast<const TaskHeader*>(data)->kind == static_cast<u32>(PacketKind::Task)) {
+        const auto& task = *reinterpret_cast<const TaskHeader*>(data);
+        struct ProfEnd { // sotcport: SOTC_B_PROFILE
+            u64 start;
+            const void* fn;
+            ~ProfEnd() {
+                if (g_bprof.on) {
+                    const u64 spent = __rdtsc() - start;
+                    ++g_bprof.count[BProfile::Task];
+                    g_bprof.cycles[BProfile::Task] += spent;
+                    auto& entry = g_bprof.tasks[fn];
+                    ++entry.first;
+                    entry.second += spent;
+                    g_bprof.Report();
+                }
+            }
+        } prof_end{prof_start, task.run};
+        Scheduler::pipe_busy.store(&self.scheduler, std::memory_order_relaxed); // TEMP
+        self.scheduler.PopPendingOperations();
+        reinterpret_cast<TaskFn>(task.run)(self, data + sizeof(TaskHeader));
+        Scheduler::pipe_busy.store(nullptr, std::memory_order_relaxed); // TEMP
+        return;
+    }
+    auto& state = *self.pipe_state;
+    const auto& header = *reinterpret_cast<const PacketHeader*>(data);
+    // sotcport (draw lanes): the blocks the lanes' register copies have to take again.
+    const AppliedPacket applied =
+        ApplyPacket(state, data, size, self.draw_lanes ? &self.draw_lanes->Dirty() : nullptr);
+    // sotcport: whether a register's value changes (blocks are sent when written, often with
+    // the same values again): see TryChainIndirectDraw.
+    self.packet_regs_changed = applied.regs_changed;
+    const auto kind = applied.kind;
+    const IndirectDraw* indirect = applied.indirect;
+    if (applied.verify) {
         // SOTC_PIPE_VERIFY=N: every Nth packet carries the live register file; stage B's copy
         // must be identical.
-        const auto* live = reinterpret_cast<const AmdGpu::Regs*>(in);
-        in += sizeof(AmdGpu::Regs);
+        const auto* live = applied.verify;
         static u64 checks = 0, mismatches = 0;
         ++checks;
         if (std::memcmp(state.regs.reg_array.data(), live->reg_array.data(),
@@ -1998,15 +2081,6 @@ void Rasterizer::RunPacket(void* context, const u8* data, u32 size) {
                      mismatches);
         }
     }
-    ASSERT(static_cast<u32>(in - data) == size);
-    // sotcport: the target extents found by the command processor count as registers here.
-    if (!self.packet_regs_changed &&
-        (std::memcmp(&state.cb_extent, &header.cb_extent, sizeof(state.cb_extent)) != 0 ||
-         std::memcmp(&state.db_extent, &header.db_extent, sizeof(state.db_extent)) != 0)) {
-        self.packet_regs_changed = true;
-    }
-    state.cb_extent = header.cb_extent;
-    state.db_extent = header.db_extent;
     stage_state = &state;
 
     Scheduler::pipe_busy.store(&self.scheduler, std::memory_order_relaxed); // TEMP
@@ -2016,6 +2090,9 @@ void Rasterizer::RunPacket(void* context, const u8* data, u32 size) {
     if (header.game_sync && self.runtime.GuestWritesPending()) {
         self.runtime.FlushBarriers();
     }
+    // sotcport (SOTC_B_PROFILE): which path the draw takes, set on the way.
+    g_prof_memo_hit = false;
+    g_prof_chained = false;
     switch (kind) {
     case PacketKind::Draw:
         self.DrawRecord(static_cast<const GraphicsPipeline*>(header.pipeline), header.is_indexed,
@@ -2034,6 +2111,22 @@ void Rasterizer::RunPacket(void* context, const u8* data, u32 size) {
         self.DispatchIndirectRecord(static_cast<const ComputePipeline*>(header.pipeline),
                                     indirect->arg_address, indirect->offset, indirect->stride);
         break;
+    }
+    if (g_bprof.on) { // sotcport: SOTC_B_PROFILE
+        u32 slot;
+        const bool chained = g_prof_chained;
+        const bool memo = g_prof_memo_hit;
+        switch (kind) {
+        case PacketKind::Draw: slot = memo ? BProfile::DrawMemo : BProfile::DrawFull; break;
+        case PacketKind::DrawIndirect:
+            slot = chained ? BProfile::IndirectChain : memo ? BProfile::IndirectMemo : BProfile::IndirectFull;
+            break;
+        case PacketKind::Dispatch: slot = memo ? BProfile::DispatchMemo : BProfile::Dispatch; break;
+        default: slot = BProfile::DispatchIndirect; break;
+        }
+        ++g_bprof.count[slot];
+        g_bprof.cycles[slot] += __rdtsc() - prof_start;
+        g_bprof.Report();
     }
     Shader::Info::num_ud_snapshots = 0;
     Scheduler::pipe_busy.store(nullptr, std::memory_order_relaxed); // TEMP
@@ -2113,6 +2206,7 @@ bool Rasterizer::BindResources(const Pipeline* pipeline) {
         return false;
     }
     if (memo_hit && !(other_size && strict_dims)) {
+        g_prof_memo_hit = true; // sotcport: SOTC_B_PROFILE
         bind_memo.dims = dims;
         // The dispatch before, with the same bindings, was not one of the copies or clears done
         // another way below (else it would have left no memo); another size was checked above.

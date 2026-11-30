@@ -206,6 +206,15 @@ public:
                                          AmdGpu::BorderColorBuffer border_color_base,
                                          bool is_depth);
 
+    /// sotcport (draw lanes): the image without touching it (the LRU list is stage B's).
+    [[nodiscard]] Image& PeekImage(ImageId id) {
+        return slot_images[id];
+    }
+    /// sotcport (draw lanes): GetSampler's result when the sampler exists already, changing
+    /// nothing (its LRU touch is left to TouchSampler on stage B); null otherwise.
+    [[nodiscard]] Sampler* PeekSampler(const AmdGpu::Sampler& sampler, bool is_depth);
+    void TouchSampler(Sampler& sampler);
+
     /// Retrieves the image with the specified id.
     [[nodiscard]] Image& GetImage(ImageId id) {
         auto& image = slot_images[id];
