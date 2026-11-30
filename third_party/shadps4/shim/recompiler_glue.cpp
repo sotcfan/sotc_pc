@@ -446,20 +446,31 @@ void BuildCommon(Shader::RuntimeInfo& info, const AmdGpu::ShaderProgram& program
 } // namespace
 
 bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& out,
-                   std::string& error, const void* layer_vs, const void* layer_ps) {
+                   std::string& error, const void* layer_vs, const void* layer_ps, u32* live_regs,
+                   const TranslatedDraw* cached) {
     // With the GPU layer's programs (its Shader::Info, from the pipeline observer) the shaders
     // are not translated: the native renderer runs the layer's own SPIR-V; what the state needs
     // from the programs (the pixel shader's outputs, the fetch shader) comes from the layer's.
     const auto* layer_vs_info = static_cast<const Shader::Info*>(layer_vs);
     const auto* layer_ps_info = static_cast<const Shader::Info*>(layer_ps);
     out = TranslatedDraw{};
-    if (state.regs.size() != AmdGpu::Regs::NumRegs) {
-        error = "incomplete register file";
+    if (cached && !layer_vs_info) {
+        error = "a cached state needs the layer's programs";
         return false;
     }
-    const auto regs_storage = std::make_unique<AmdGpu::Regs>();
-    AmdGpu::Regs& regs = *regs_storage;
-    std::memcpy(regs.reg_array.data(), state.regs.data(), sizeof(regs.reg_array));
+    // The caller's live register file (the packet's values are written into it, as the command
+    // processor does), or a copy of the state's.
+    std::unique_ptr<AmdGpu::Regs> regs_storage;
+    if (!live_regs) {
+        if (state.regs.size() != AmdGpu::Regs::NumRegs) {
+            error = "incomplete register file";
+            return false;
+        }
+        regs_storage = std::make_unique<AmdGpu::Regs>();
+        std::memcpy(regs_storage->reg_array.data(), state.regs.data(),
+                    sizeof(regs_storage->reg_array));
+    }
+    AmdGpu::Regs& regs = live_regs ? *reinterpret_cast<AmdGpu::Regs*>(live_regs) : *regs_storage;
 
     // What the draw packet puts in the registers (Liverpool::ProcessGraphics; the PM4Cmd*
     // structs in pm4_cmds.h, dword 0 the header).
@@ -501,6 +512,69 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
         return true;
     }
 
+    // Vertex attributes (GraphicsPipeline::GetVertexInputs; one binding per attribute): per
+    // draw (the V#s come with the user data).
+    const auto fill_vertex_inputs = [&](const Shader::Info& vs_info,
+                                        Shader::Gcn::FetchShaderData& fetch) {
+        if (Shader::Gcn::ParseFetchShader(vs_info, fetch)) {
+            using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
+            for (const auto& attrib : fetch.attributes) {
+                const AmdGpu::Buffer buffer = attrib.GetSharp(vs_info);
+                const auto step_rate = attrib.GetStepRate();
+                out.vertex_inputs.push_back({
+                    .vk_format = u32(Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(),
+                                                                           buffer.GetNumberFmt())),
+                    .address = buffer.base_address,
+                    .size = buffer.base_address ? buffer.GetSize() : 0,
+                    .stride = buffer.GetStride(),
+                    .per_instance = step_rate != InstanceIdType::None,
+                    .divisor = step_rate == InstanceIdType::OverStepRate0
+                                   ? regs.vgt_instance_step_rate_0
+                                   : (step_rate == InstanceIdType::OverStepRate1
+                                          ? regs.vgt_instance_step_rate_1
+                                          : 1u),
+                });
+            }
+        }
+    };
+
+    // The draw's arguments (per draw).
+    const auto fill_arguments = [&](const Shader::Info& vs_info,
+                                    const Shader::Gcn::FetchShaderData& fetch) {
+        // --- draw arguments (Rasterizer::DrawRecord, GetDrawOffsets, ObtainIndexBuffer) -----------
+        out.count = regs.num_indices;
+        out.instances = regs.num_instances.NumInstances();
+        out.vertex_offset = regs.index_offset;
+        if (!fetch.Empty()) {
+            if (out.vertex_offset == 0 && fetch.vertex_offset_sgpr != -1) {
+                out.vertex_offset = vs_info.UserData()[fetch.vertex_offset_sgpr];
+            }
+            if (fetch.instance_offset_sgpr != -1) {
+                out.instance_offset = vs_info.UserData()[fetch.instance_offset_sgpr];
+            }
+        }
+        if (indirect) {
+            // The arguments replace the registers' (DrawIndirectRecord: the index buffer starts at
+            // INDEX_BASE, the command's first index moves into it here).
+            const auto& args = state.indirect_args;
+            out.count = args[0];
+            out.instances = args[1];
+            if (out.indexed) {
+                index_offset = args[2];
+                out.vertex_offset = args[3]; // s32 in the command, kept as its bits
+                out.instance_offset = args[4];
+            } else {
+                out.vertex_offset = args[2];
+                out.instance_offset = args[3];
+            }
+        }
+        if (out.indexed) {
+            out.index32 = regs.index_buffer_type.index_type != AmdGpu::IndexType::Index16;
+            out.index_address = regs.index_base_address.Address<VAddr>() +
+                                u64{index_offset} * (out.index32 ? 4 : 2);
+        }
+    };
+
     // Draws the GPU layer does not render as draws (Rasterizer::FilterDrawPasses).
     using Mode = AmdGpu::ColorControl::OperationMode;
     const auto mode = regs.color_control.mode;
@@ -531,6 +605,20 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
 
     // Color targets as the shader recompiler sees them (PipelineCache::RefreshGraphicsKey, first
     // pass).
+    // A draw whose pipeline state is the cached one's: only what changes per draw.
+    if (cached) {
+        const bool indexed = out.indexed;
+        out = *cached;
+        out.indexed = indexed;
+        out.vertex_inputs.clear();
+        out.index_address = 0;
+        out.instance_offset = 0;
+        Shader::Gcn::FetchShaderData fetch{};
+        fill_vertex_inputs(*layer_vs_info, fetch);
+        fill_arguments(*layer_vs_info, fetch);
+        return true;
+    }
+
     std::array<Shader::PsColorBuffer, Shader::MaxColorBuffers> color_buffers{};
     const bool skip_cb_binding = mode == Mode::Disable;
     for (u32 cb = 0; cb < AmdGpu::NUM_COLOR_BUFFERS && !skip_cb_binding; ++cb) {
@@ -691,28 +779,8 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
         }
     }
 
-    // Vertex attributes (GraphicsPipeline::GetVertexInputs; one binding per attribute).
     Shader::Gcn::FetchShaderData fetch{};
-    if (Shader::Gcn::ParseFetchShader(vs_info, fetch)) {
-        using InstanceIdType = Shader::Gcn::VertexAttribute::InstanceIdType;
-        for (const auto& attrib : fetch.attributes) {
-            const AmdGpu::Buffer buffer = attrib.GetSharp(vs_info);
-            const auto step_rate = attrib.GetStepRate();
-            out.vertex_inputs.push_back({
-                .vk_format = u32(Vulkan::LiverpoolToVK::SurfaceFormat(buffer.GetDataFmt(),
-                                                                       buffer.GetNumberFmt())),
-                .address = buffer.base_address,
-                .size = buffer.base_address ? buffer.GetSize() : 0,
-                .stride = buffer.GetStride(),
-                .per_instance = step_rate != InstanceIdType::None,
-                .divisor = step_rate == InstanceIdType::OverStepRate0
-                               ? regs.vgt_instance_step_rate_0
-                               : (step_rate == InstanceIdType::OverStepRate1
-                                      ? regs.vgt_instance_step_rate_1
-                                      : 1u),
-            });
-        }
-    }
+    fill_vertex_inputs(vs_info, fetch);
 
     // --- fixed function state (GraphicsPipeline's constructor) ---------------------------------
     const auto prim_type = regs.primitive_type;
@@ -1025,38 +1093,7 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
         out.bias_slope = (front ? regs.poly_offset.front_scale : regs.poly_offset.back_scale) / 16.f;
     }
 
-    // --- draw arguments (Rasterizer::DrawRecord, GetDrawOffsets, ObtainIndexBuffer) -----------
-    out.count = regs.num_indices;
-    out.instances = regs.num_instances.NumInstances();
-    out.vertex_offset = regs.index_offset;
-    if (!fetch.Empty()) {
-        if (out.vertex_offset == 0 && fetch.vertex_offset_sgpr != -1) {
-            out.vertex_offset = vs_info.UserData()[fetch.vertex_offset_sgpr];
-        }
-        if (fetch.instance_offset_sgpr != -1) {
-            out.instance_offset = vs_info.UserData()[fetch.instance_offset_sgpr];
-        }
-    }
-    if (indirect) {
-        // The arguments replace the registers' (DrawIndirectRecord: the index buffer starts at
-        // INDEX_BASE, the command's first index moves into it here).
-        const auto& args = state.indirect_args;
-        out.count = args[0];
-        out.instances = args[1];
-        if (out.indexed) {
-            index_offset = args[2];
-            out.vertex_offset = args[3]; // s32 in the command, kept as its bits
-            out.instance_offset = args[4];
-        } else {
-            out.vertex_offset = args[2];
-            out.instance_offset = args[3];
-        }
-    }
-    if (out.indexed) {
-        out.index32 = regs.index_buffer_type.index_type != AmdGpu::IndexType::Index16;
-        out.index_address = regs.index_base_address.Address<VAddr>() +
-                            u64{index_offset} * (out.index32 ? 4 : 2);
-    }
+    fill_arguments(vs_info, fetch);
     return true;
 }
 

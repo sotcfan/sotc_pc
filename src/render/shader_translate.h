@@ -300,9 +300,14 @@ struct TranslatedDraw {
 // the draw's programs (from the pipeline observer, on its thread): the shaders are not translated
 // (TranslatedDraw::vs/ps keep only their hashes) and what the state needs from the programs comes
 // from the layer's — the cheap path the native renderer's executor uses.
+// `live_regs`: the caller's own register file (RegisterCount dwords; the draw packet's values are
+// written into it) instead of a copy of state.regs. `cached`: a state made before for the same
+// pipeline-relevant registers and programs: only what changes per draw (vertex inputs, draw
+// arguments) is made (needs `layer_vs`).
 bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& out,
                    std::string& error, const void* layer_vs = nullptr,
-                   const void* layer_ps = nullptr);
+                   const void* layer_ps = nullptr, u32* live_regs = nullptr,
+                   const TranslatedDraw* cached = nullptr);
 
 // Translates a compute program for the current contents of game memory (the SPIR-V depends on
 // the descriptors it reads: buffer formats, image types...). Only on the GPU command processor

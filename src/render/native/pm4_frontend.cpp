@@ -20,6 +20,8 @@
 #include <vector>
 
 #include "common/log.h"
+#include <xxhash.h>
+
 #include "gpu/gpu.h"
 #include "loader/crash.h"
 #include "hle/kernel/gpu_memory.h"
@@ -317,9 +319,20 @@ public:
 
     void MeasureState(const u64* permutations, const void* const* infos) {
         const auto start = Clock::now();
-        state_scratch.regs.resize(translate::RegisterCount);
-        gpu::ReadRegisterFile(state_scratch.regs.data());
+        // The layer's live register file (its values are the draw's; TranslateDraw writes the
+        // draw packet's values into it again, the same ones).
+        u32* live = const_cast<u32*>(gpu::RegisterFile());
         gpu::ReadRenderTargetExtents(state_scratch.cb_extent.data(), state_scratch.db_extent);
+        // What the pipeline state depends on: the context registers, the VGT uconfig block, the
+        // graphics programs' registers, the permutations and the render target extents.
+        u64 key = XXH3_64bits(live + 0xA000, 0x400 * 4);
+        key ^= XXH3_64bits(live + 0xC200, 0x100 * 4) * 3;
+        // The programs' registers (PGM_LO/HI, RSRC1/2), not their user data (per draw).
+        key ^= XXH3_64bits(live + indices.programs[Fragment], 4 * 4) * 5;
+        key ^= XXH3_64bits(live + indices.programs[Vertex], 4 * 4) * 19;
+        key ^= (permutations[Vertex] * 7) ^ (permutations[Fragment] * 11);
+        key ^= XXH3_64bits(state_scratch.cb_extent.data(), sizeof(state_scratch.cb_extent)) * 13;
+        key ^= u64{state_scratch.db_extent} * 17;
         state_scratch.indirect = false;
         const u32 opcode = (awaiting_packet[0] >> 8) & 0xFF;
         if (opcode == op::DrawIndirect || opcode == op::DrawIndexIndirect) {
@@ -329,8 +342,18 @@ public:
         const auto read = Clock::now();
         translate::TranslatedDraw draw;
         std::string error;
+        const auto cached = state_cache.find(key);
+        const bool hit = cached != state_cache.end();
+        stats.state_hits += hit;
         const bool ok = translate::TranslateDraw(state_scratch, awaiting_packet, draw, error,
-                                                 infos[Vertex], infos[Fragment]);
+                                                 infos[Vertex], infos[Fragment], live,
+                                                 hit ? &cached->second : nullptr);
+        if (ok && !hit && draw.skipped.empty()) {
+            if (state_cache.size() > 4096) {
+                state_cache.clear();
+            }
+            state_cache.emplace(key, draw);
+        }
         const auto done = Clock::now();
         stats.state_read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(read - start).count();
         stats.state_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(done - read).count();
@@ -1578,9 +1601,9 @@ private:
         }
         if (measure_state && stats.state_draws) {
             LOG_INFO("Native",
-                     "state: {} draws, {} skipped; register file read {:.2f} us, state {:.2f} us "
-                     "a draw ({:.1f} ms/s); {} distinct pipelines in 5 s, {} since start",
-                     stats.state_draws, stats.state_skipped,
+                     "state: {} draws ({} from the cache), {} skipped; key {:.2f} us, state {:.2f} "
+                     "us a draw ({:.1f} ms/s); {} distinct pipelines in 5 s, {} since start",
+                     stats.state_draws, stats.state_hits, stats.state_skipped,
                      stats.state_read_ns / 1e3 / stats.state_draws,
                      stats.state_ns / 1e3 / stats.state_draws,
                      (stats.state_ns + stats.state_read_ns) / 1e6 / seconds,
@@ -1678,7 +1701,7 @@ private:
         u64 resolved_at_submission = 0, resolved_later = 0, unresolved_at_layer = 0, timed = 0;
         u64 waits_on_registers = 0, unresolved_gpu_label = 0, unresolved_cpu_label = 0;
         u64 speculative_same = 0, speculative_different = 0, walk_faults = 0;
-        u64 state_draws = 0, state_skipped = 0, state_ns = 0, state_read_ns = 0;
+        u64 state_draws = 0, state_skipped = 0, state_ns = 0, state_read_ns = 0, state_hits = 0;
         double lead_us = 0, resolve_us = 0;
         u64 buffer_bindings = 0, buffer_bytes = 0, huge_buffers = 0;
         u64 largest_size = 0, largest_address = 0;
@@ -1771,6 +1794,7 @@ private:
     // N4d: the state measurement.
     translate::DrawState state_scratch;
     std::unordered_set<u64> frame_pipelines, all_pipelines;
+    std::unordered_map<u64, translate::TranslatedDraw> state_cache; // by register key
     std::map<std::string, u64> draw_results;
     std::map<u64, u64> draw_same_programs;
     std::map<u64, std::pair<u64, u64>> draw_different_programs;
