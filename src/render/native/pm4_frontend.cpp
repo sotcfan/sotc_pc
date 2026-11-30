@@ -569,9 +569,9 @@ public:
     }
 
     // A program the layer compiled or loaded (its thread): its SRT walker.
-    void OnLayerProgram(u64 hash, const void* walker, u32 flat_dwords) {
+    void OnLayerProgram(u64 hash, const void* walker, u32 flat_dwords, const void* info) {
         std::scoped_lock lock{mutex};
-        walkers[hash] = {reinterpret_cast<Walker>(const_cast<void*>(walker)), flat_dwords};
+        walkers[hash] = {reinterpret_cast<Walker>(const_cast<void*>(walker)), flat_dwords, info};
     }
 
 private:
@@ -595,6 +595,41 @@ private:
                 it->second.walker(user_data, flat.data(), read_log.data());
             }
             flat.resize(it->second.flat_dwords);
+            // N3a: the game memory the item's buffers cover (its working set).
+            if (it->second.info) {
+                buffers.clear();
+                gpu::ListProgramBuffers(it->second.info, flat.data(),
+                                        static_cast<u32>(flat.size()), buffers);
+                for (const auto& range : buffers) {
+                    NoteBuffer(range);
+                }
+            }
+        }
+    }
+
+    // N3a statistics: buffer bindings, bytes, and the distinct 64 KiB pages they cover (the
+    // native memory mirror's granularity), read and written.
+    void NoteBuffer(const gpu::BufferRange& range) {
+        ++stats.buffer_bindings;
+        stats.buffer_bytes += range.size;
+        if (range.size == 0) {
+            return;
+        }
+        const u64 first = range.address >> 16;
+        const u64 last = (range.address + range.size - 1) >> 16;
+        if (last - first > 4096) {
+            ++stats.huge_buffers; // > 256 MiB: counted, not walked
+            if (range.size > stats.largest_size) {
+                stats.largest_size = range.size;
+                stats.largest_address = range.address;
+            }
+            return;
+        }
+        for (u64 page = first; page <= last; ++page) {
+            stats.pages_read.insert(page);
+            if (range.written) {
+                stats.pages_written.insert(page);
+            }
         }
     }
 
@@ -835,6 +870,21 @@ private:
         LOG_INFO("Native", "frontend: after GPU label waits, read at submission anyway: {} same as "
                            "the layer, {} different",
                  stats.speculative_same, stats.speculative_different);
+        LOG_INFO("Native", "frontend: buffers: {} bindings, {:.1f} GB bound; {} distinct 64 KiB pages "
+                           "({} MiB), {} written ({} MiB); {} over 256 MiB",
+                 stats.buffer_bindings, stats.buffer_bytes / 1e9, stats.pages_read.size(),
+                 stats.pages_read.size() / 16, stats.pages_written.size(),
+                 stats.pages_written.size() / 16, stats.huge_buffers);
+        {
+            u64 mapped = 0, gpu_types = 0;
+            for (const auto& [start, end] : hle::kernel::MappedRanges()) {
+                mapped += end - start;
+            }
+            (void)gpu_types;
+            // The largest V# ranges seen (huge buffers: what do they cover?).
+            LOG_INFO("Native", "frontend: game memory mapped {:.2f} GiB; largest buffer {:#x}+{:#x}",
+                     mapped / double(1ull << 30), stats.largest_address, stats.largest_size);
+        }
         {
             std::vector<std::pair<u64, Difference>> flat_top(stats.flat_differences.begin(),
                                                              stats.flat_differences.end());
@@ -900,6 +950,9 @@ private:
         u64 waits_on_registers = 0, unresolved_gpu_label = 0, unresolved_cpu_label = 0;
         u64 speculative_same = 0, speculative_different = 0;
         double lead_us = 0, resolve_us = 0;
+        u64 buffer_bindings = 0, buffer_bytes = 0, huge_buffers = 0;
+        u64 largest_size = 0, largest_address = 0;
+        std::unordered_set<u64> pages_read, pages_written;
         std::map<u64, Difference> flat_differences; // by program
         std::array<u64, 256> opcodes{};
         std::map<u32, Difference> differences;
@@ -932,9 +985,11 @@ private:
     struct ProgramWalker {
         Walker walker;
         u32 flat_dwords;
+        const void* info; // the layer's Shader::Info (gpu::ListProgramBuffers)
     };
     std::unordered_map<u64, ProgramWalker> walkers;
     std::vector<u64> read_log = std::vector<u64>(1 << 16); // the walker's (unused here)
+    std::vector<gpu::BufferRange> buffers; // ListProgramBuffers' output (scratch)
     std::array<std::vector<u32>, 7> awaiting_flats;
     std::array<std::vector<u32>, 7> awaiting_speculative;
     bool awaiting_pipeline = false;       // OnLayerPipeline compares awaiting_programs
@@ -973,8 +1028,9 @@ void InstallFrontend() {
                                     const std::uint32_t* flat_dwords) {
             g_frontend->OnLayerPipeline(hashes, flats, flat_dwords);
         });
-        gpu::SetProgramObserver([](std::uint64_t hash, const void* walker, std::uint32_t dwords) {
-            g_frontend->OnLayerProgram(hash, walker, dwords);
+        gpu::SetProgramObserver([](std::uint64_t hash, const void* walker, std::uint32_t dwords,
+                                   const void* info) {
+            g_frontend->OnLayerProgram(hash, walker, dwords, info);
         });
     }
 }

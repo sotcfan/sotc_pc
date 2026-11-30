@@ -33,9 +33,11 @@ using PipelineObserver = void (*)(const u64* program_hashes, const u32* const* f
 inline PipelineObserver g_pipeline_observer = nullptr;
 
 // sotcport: called when the command processor gets a program it did not have (its thread): the
-// program's SRT walker (Shader::PFN_SrtWalker, null when it reads no SRT) and the size of its
-// flattened user data in dwords. Validation of the native renderer.
-using ProgramObserver = void (*)(u64 hash, const void* walker, u32 flat_dwords);
+// program's SRT walker (Shader::PFN_SrtWalker, null when it reads no SRT), the size of its
+// flattened user data in dwords and its Shader::Info (kept as long as the layer runs).
+// Validation of the native renderer.
+using ProgramObserver = void (*)(u64 hash, const void* walker, u32 flat_dwords,
+                                 const void* info);
 inline ProgramObserver g_program_observer = nullptr;
 
 } // namespace AmdGpu

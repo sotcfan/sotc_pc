@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 #include <string>
 
 namespace render::translate {
@@ -81,9 +82,18 @@ void SetPipelineObserver(PipelineObserver observer);
 // `observer` gets each program the GPU layer compiles or loads: its OrbShdr hash, its SRT walker
 // (Shader::PFN_SrtWalker: walker(user_data, flat_out, read_log) fills the flattened user data
 // past the 16 registers; null when the program reads no SRT) and the flattened size in dwords.
+// `info` identifies the program for ListProgramBuffers.
 using ProgramObserver = void (*)(std::uint64_t hash, const void* walker,
-                                 std::uint32_t flat_dwords);
+                                 std::uint32_t flat_dwords, const void* info);
 void SetProgramObserver(ProgramObserver observer);
+// The game memory buffers (V#s) program `info` (from the program observer) reads or writes, for
+// the flattened user data `flat` (`flat_dwords` dwords). Any thread.
+struct BufferRange {
+    std::uint64_t address = 0, size = 0;
+    bool written = false;
+};
+void ListProgramBuffers(const void* info, const std::uint32_t* flat, std::uint32_t flat_dwords,
+                        std::vector<BufferRange>& out);
 
 // Diagnostics: a register of the GPU layer's register file (shadPS4's reg_array index: context
 // registers at 0xA000 + offset, SH at 0x2C00, uconfig at 0xC000) as it is right now. Only

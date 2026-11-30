@@ -31,6 +31,7 @@
 
 
 #include "common/logging/log.h"
+#include "shader_recompiler/info.h"
 #include "common/path_util.h"
 #include "core/address_space.h"
 #include "core/libraries/kernel/process.h"
@@ -1137,6 +1138,35 @@ void SetPipelineObserver(PipelineObserver observer) {
 
 void SetProgramObserver(ProgramObserver observer) {
     AmdGpu::g_program_observer = reinterpret_cast<AmdGpu::ProgramObserver>(observer);
+}
+
+void ListProgramBuffers(const void* program, const std::uint32_t* flat, std::uint32_t flat_dwords,
+                        std::vector<BufferRange>& out) {
+    const auto& info = *static_cast<const Shader::Info*>(program);
+    // The V#s are read from the flattened user data the caller gives, through the snapshot the
+    // two-stage pipeline installs for stage B (Info::UdSnapshot, thread-local).
+    auto& snapshot = Shader::Info::ud_snapshots[0];
+    const auto saved = snapshot;
+    const u32 saved_count = Shader::Info::num_ud_snapshots;
+    snapshot = {.info = &info,
+                .user_data = {flat, std::min<u32>(flat_dwords, 16)},
+                .flat = {flat, flat_dwords},
+                .pgm_base = info.pgm_base,
+                .patches = {}};
+    Shader::Info::num_ud_snapshots = 1;
+    for (const auto& buffer : info.buffers) {
+        if (buffer.IsSpecial()) {
+            continue;
+        }
+        const AmdGpu::Buffer sharp = buffer.GetSharp(info);
+        if (!sharp.Valid() || !sharp || sharp.base_address <= 1) {
+            continue;
+        }
+        out.push_back({.address = sharp.base_address, .size = sharp.GetSize(),
+                       .written = buffer.is_written});
+    }
+    Shader::Info::num_ud_snapshots = saved_count;
+    snapshot = saved;
 }
 
 const std::uint32_t* RegisterFile() {

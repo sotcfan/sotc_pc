@@ -743,7 +743,7 @@ PipelineCache::Result PipelineCache::GetProgram(HwStage hw_stage, SwStage sw_sta
         if (AmdGpu::g_program_observer) [[unlikely]] { // sotcport: the native renderer
             AmdGpu::g_program_observer(
                 params.hash, reinterpret_cast<const void*>(program->info.srt_info.walker_func),
-                program->info.srt_info.flattened_bufsize_dw);
+                program->info.srt_info.flattened_bufsize_dw, &program->info);
         }
 
         RegisterShaderMeta(program->info, spec.fetch_shader_data, spec, perm_hash, 0);

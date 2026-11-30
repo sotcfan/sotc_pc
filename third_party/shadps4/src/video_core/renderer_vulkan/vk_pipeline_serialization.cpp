@@ -276,7 +276,7 @@ bool PipelineCache::LoadPipelineStage(Serialization::Archive& ar, size_t stage) 
             const auto& info = it_pgm.value()->info;
             AmdGpu::g_program_observer(info.pgm_hash,
                                        reinterpret_cast<const void*>(info.srt_info.walker_func),
-                                       info.srt_info.flattened_bufsize_dw);
+                                       info.srt_info.flattened_bufsize_dw, &info);
         }
     } else {
         const auto& it = std::ranges::find(it_pgm.value()->modules, spec, &Program::Module::spec);
