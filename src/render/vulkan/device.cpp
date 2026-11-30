@@ -239,18 +239,36 @@ bool Device::Initialize() {
     has_dynamic_write_mask_ = has("VK_EXT_extended_dynamic_state3") &&
                               dynamic_state3.extendedDynamicState3ColorWriteMask;
 
+    // Sparse binding gets a queue of its own (another family that binds), so binding never
+    // waits for the work queue: the memory mirror binds while holding its lock, and work
+    // recorded under the work queue's lock reads the mirror (a lock order inversion otherwise).
+    sparse_family_ = ~0u;
+    for (u32 i = 0; i < families.size(); i++) {
+        if (i != queue_family_ && (families[i].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) {
+            sparse_family_ = i;
+            break;
+        }
+    }
     const float priority = 1.0f;
-    const VkDeviceQueueCreateInfo queue_info{
-        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueFamilyIndex = queue_family_,
-        .queueCount = 1,
-        .pQueuePriorities = &priority,
+    const VkDeviceQueueCreateInfo queue_infos[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = queue_family_,
+            .queueCount = 1,
+            .pQueuePriorities = &priority,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
+            .queueFamilyIndex = sparse_family_,
+            .queueCount = 1,
+            .pQueuePriorities = &priority,
+        },
     };
     const VkDeviceCreateInfo device_info{
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &features,
-        .queueCreateInfoCount = 1,
-        .pQueueCreateInfos = &queue_info,
+        .queueCreateInfoCount = sparse_family_ == ~0u ? 1u : 2u,
+        .pQueueCreateInfos = queue_infos,
         .enabledExtensionCount = static_cast<u32>(extensions.size()),
         .ppEnabledExtensionNames = extensions.data(),
     };
@@ -264,6 +282,9 @@ bool Device::Initialize() {
     RENDER_VK_DEVICE_FUNCTIONS(RENDER_VK_LOAD_DEVICE)
 #undef RENDER_VK_LOAD_DEVICE
     api_.vkGetDeviceQueue(device_, queue_family_, 0, &queue_);
+    if (sparse_family_ != ~0u) {
+        api_.vkGetDeviceQueue(device_, sparse_family_, 0, &sparse_queue_);
+    }
 
     // Host-visible, coherent memory: on this GPU (resizable BAR) it can also be device-local.
     VkPhysicalDeviceMemoryProperties memory{};
@@ -480,7 +501,9 @@ bool Device::CreateSparseBuffer(u64 size, VkBuffer& out, u64& device_address) {
 }
 
 bool Device::BindSparse(std::span<const VkSparseBufferMemoryBindInfo> binds) {
-    std::scoped_lock lock{g_queue_mutex};
+    static std::mutex sparse_mutex;
+    std::unique_lock lock{sparse_queue_ ? sparse_mutex : g_queue_mutex};
+    const VkQueue queue = sparse_queue_ ? sparse_queue_ : queue_;
     if (!sparse_fence_) {
         const VkFenceCreateInfo fence_info{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         api_.vkCreateFence(device_, &fence_info, nullptr, &sparse_fence_);
@@ -491,7 +514,7 @@ bool Device::BindSparse(std::span<const VkSparseBufferMemoryBindInfo> binds) {
         .pBufferBinds = binds.data(),
     };
     api_.vkResetFences(device_, 1, &sparse_fence_);
-    if (const VkResult result = api_.vkQueueBindSparse(queue_, 1, &info, sparse_fence_);
+    if (const VkResult result = api_.vkQueueBindSparse(queue, 1, &info, sparse_fence_);
         result != VK_SUCCESS) {
         LOG_ERROR("NativeVk", "vkQueueBindSparse: {}", ResultName(result));
         return false;

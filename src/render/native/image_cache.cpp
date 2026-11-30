@@ -308,6 +308,14 @@ bool ImageCache::RecordUpload(VkCommandBuffer cmd, Entry& entry) {
         source = linear.buffer;
         source_offset = 0;
     }
+    RecordCopyIn(cmd, entry, source, source_offset);
+    return true;
+}
+
+void ImageCache::RecordCopyIn(VkCommandBuffer cmd, Entry& entry, VkBuffer source,
+                              u64 source_offset) {
+    const auto& api = device.api();
+    const translate::ImageBinding& b = entry.binding;
     const VkImageSubresourceRange whole{entry.all_aspects, 0, b.levels, 0, entry.layers};
     VkImageMemoryBarrier to_transfer{
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -336,6 +344,17 @@ bool ImageCache::RecordUpload(VkCommandBuffer cmd, Entry& entry) {
                              VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1,
                              &to_general);
     entry.uploaded = true;
+}
+
+bool ImageCache::RecordUploadLinear(VkCommandBuffer cmd, Entry& entry, std::span<const u8> linear) {
+    vk::HostBuffer staging;
+    if (!device.CreateHostBuffer(linear.size(), staging)) {
+        last_failure = "no staging buffer";
+        return false;
+    }
+    temporary.push_back(staging);
+    std::memcpy(staging.data, linear.data(), linear.size());
+    RecordCopyIn(cmd, entry, staging.buffer, 0);
     return true;
 }
 

@@ -3,6 +3,7 @@
 #include <array>
 #include <map>
 #include <memory>
+#include <span>
 #include <tuple>
 #include <vector>
 
@@ -46,6 +47,9 @@ public:
     // the image in GENERAL layout. Temporary buffers live until Release. False when the image's
     // memory is not in one mirror block (not handled yet).
     bool RecordUpload(VkCommandBuffer cmd, Entry& entry);
+    // Records the upload of `entry` from linear bytes the caller gives (the layout of the
+    // binding's copies: what gpu::ReadLayerImage reads), leaving it in GENERAL layout.
+    bool RecordUploadLinear(VkCommandBuffer cmd, Entry& entry, std::span<const u8> linear);
     // Records a copy of the image into `out` (linear, the layout of the binding's copies).
     void RecordReadback(VkCommandBuffer cmd, const Entry& entry, const vk::HostBuffer& out);
     // Frees the temporary objects of the uploads recorded so far (after their work finished).
@@ -72,6 +76,7 @@ private:
         }
     };
     VkPipeline DetilePipeline(const translate::ImageBinding& binding);
+    void RecordCopyIn(VkCommandBuffer cmd, Entry& entry, VkBuffer source, u64 source_offset);
     bool EnsureDetileLayout();
 
     vk::Device& device;

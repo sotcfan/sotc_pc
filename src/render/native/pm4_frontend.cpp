@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <format>
 #include <map>
 #include <mutex>
 #include <memory>
@@ -22,6 +23,7 @@
 #include "gpu/gpu.h"
 #include "loader/crash.h"
 #include "hle/kernel/gpu_memory.h"
+#include "render/native/executor.h"
 #include "render/native/image_cache.h"
 #include "render/native/memory_mirror.h"
 #include "render/shader_translate.h"
@@ -264,6 +266,19 @@ public:
         }
         Compare(item, draw);
         awaiting_programs = item.programs;
+        awaiting_opcode = item.opcode;
+        if (!draw) {
+            awaiting_compute = item.registers;
+            // The workgroup counts come with the DISPATCH_DIRECT packet itself (the registers
+            // compared are the ones before it).
+            if (item.opcode == op::DispatchDirect) {
+                awaiting_groups = {packet[1], packet[2], packet[3]};
+            }
+        }
+        // N4b: a dispatch run natively last time is compared now: the layer has posted it.
+        if (pending_dispatch) {
+            CompareDispatch();
+        }
         awaiting_flats = item.flats;
         awaiting_speculative = item.speculative;
         awaiting_after_wait = item.after_wait;
@@ -299,6 +314,135 @@ public:
         modules_bytes += spirv.size() * 4;
     }
 
+    // N4b: runs the dispatch the layer is about to post on the native device, with its inputs
+    // brought up to date (the layer's GPU writes read back into game memory, then the mirror),
+    // and keeps its outputs for CompareDispatch.
+    void SampleDispatch(u64 hash, u64 permutation, const void* info) {
+        translate::TranslatedProgram program;
+        translate::DescribeLayerProgram(info, program);
+        const auto& cs = awaiting_compute;
+        Executor::Dispatch dispatch;
+        dispatch.program = &program;
+        dispatch.permutation = permutation;
+        dispatch.groups = awaiting_groups;
+        dispatch.lds_bytes = ((cs[0x13] >> 15) & 0x1FF) * 128 * 4; // COMPUTE_PGM_RSRC2.LDS_SIZE
+        if (dispatch.groups[0] * u64{dispatch.groups[1]} * dispatch.groups[2] == 0) {
+            ++dispatch_results["skip: no workgroups"];
+            return;
+        }
+        // Inputs: what the layer's GPU wrote comes back into game memory (and so the mirror).
+        for (const auto& b : program.buffers) {
+            if ((b.kind == translate::BufferKind::Guest) && b.address && b.size) {
+                const u64 size = b.written ? b.size : std::min<u64>(b.size, 64ull << 20);
+                if (size > MemoryMirror::MaxRange) {
+                    continue;
+                }
+                gpu::SyncGuestRange(b.address, size);
+                mirror->NoteUse(b.address, size);
+            }
+        }
+        dispatch.layer_images.resize(program.image_bindings.size());
+        for (size_t j = 0; j < program.image_bindings.size(); ++j) {
+            const auto& b = program.image_bindings[j];
+            if (!b.address || b.written || b.storage) {
+                continue;
+            }
+            std::vector<u8> linear(b.guest_size, 0);
+            std::string why;
+            const u32 levels = gpu::ReadLayerImage(b, true, linear.data(), why);
+            if (levels >= b.levels) {
+                dispatch.layer_images[j] = std::move(linear);
+            } else {
+                mirror->NoteUse(b.address, b.guest_size);
+            }
+        }
+        mirror->Flush();
+        std::vector<Executor::Output> outputs;
+        const std::string result = executor->Run(dispatch, outputs);
+        if (!result.empty()) {
+            ++dispatch_results[result.substr(0, result.find(" 0x"))]; // without addresses
+            return;
+        }
+        if (outputs.empty()) {
+            ++dispatch_results["ran, writes no buffer"];
+            return;
+        }
+        // Run again: a result that changes from one run to the next depends on the order the
+        // workgroups run in (atomic counters, appends): compared with the layer, it differs
+        // without being wrong.
+        std::vector<Executor::Output> again;
+        pending_order_dependent = false;
+        if (executor->Run(dispatch, again).empty() && again.size() == outputs.size()) {
+            for (size_t k = 0; k < outputs.size(); ++k) {
+                pending_order_dependent |= again[k].bytes != outputs[k].bytes;
+            }
+        }
+        pending_dispatch = true;
+        pending_hash = hash;
+        pending_outputs = std::move(outputs);
+        // What game memory holds before the layer runs it (to count what the run changes).
+        pending_before.clear();
+        for (const auto& output : pending_outputs) {
+            std::vector<u8>& before = pending_before.emplace_back(output.size, 0);
+            if (const u8* game = hle::kernel::BackingAddress(output.address)) {
+                std::memcpy(before.data(), game,
+                            std::min(output.size, hle::kernel::ClampToMapped(output.address,
+                                                                             output.size)));
+            }
+        }
+    }
+
+    // N4b: the layer has run the dispatch sampled last: its results into game memory, compared
+    // with the native run's.
+    void CompareDispatch() {
+        pending_dispatch = false;
+        u64 different = 0, changed = 0, native_kept = 0, layer_kept = 0, size_all = 0;
+        u64 first_offset = ~u64{0};
+        u32 first_output = 0;
+        for (size_t k = 0; k < pending_outputs.size(); ++k) {
+            const auto& output = pending_outputs[k];
+            gpu::SyncGuestRange(output.address, output.size);
+            const u8* game = hle::kernel::BackingAddress(output.address);
+            const u64 size = game ? std::min(output.size, hle::kernel::ClampToMapped(
+                                                              output.address, output.size))
+                                  : 0;
+            size_all += size;
+            for (u64 i = 0; i < size; ++i) {
+                const bool differs = output.bytes[i] != game[i];
+                different += differs;
+                changed += game[i] != pending_before[k][i];
+                if (differs) {
+                    // Which side left the byte as it was before.
+                    native_kept += output.bytes[i] == pending_before[k][i];
+                    layer_kept += game[i] == pending_before[k][i];
+                    if (first_offset == ~u64{0}) {
+                        first_offset = i;
+                        first_output = static_cast<u32>(k);
+                    }
+                }
+            }
+        }
+        if (changed == 0) {
+            ++dispatch_results[different ? "different (the layer's run changed nothing)"
+                                          : "same, but the layer's run changed nothing"];
+            return;
+        }
+        if (different && pending_order_dependent) {
+            ++dispatch_results["different, order-dependent (two native runs differ too)"];
+            ++dispatch_order_programs[pending_hash];
+            return;
+        }
+        if (different == 0) {
+            ++dispatch_results["same"];
+            ++dispatch_same_programs[pending_hash];
+        } else {
+            ++dispatch_results["different"];
+            auto& diff = dispatch_different_programs[pending_hash];
+            ++diff.first;
+            diff.second = std::max(diff.second, different);
+        }
+    }
+
     // A draw or dispatch the layer ran without choosing a pipeline: what kind (draws: CB mode and
     // primitive type; dispatches: the program).
     void NoPipeline() {
@@ -324,6 +468,14 @@ public:
         }
         if (!awaiting_pipeline) {
             return;
+        }
+        // N4b: now and then, the dispatch whose pipeline the layer just chose runs natively.
+        if (executor && !awaiting_draw && awaiting_opcode == op::DispatchDirect &&
+            layer[Compute] && ++dispatches_since_sample >= 499 &&
+            Clock::now() - last_sample > std::chrono::milliseconds(50)) {
+            dispatches_since_sample = 0;
+            last_sample = Clock::now();
+            SampleDispatch(layer[Compute], permutations[Compute], infos[Compute]);
         }
         awaiting_pipeline = false;
         // The flattened user data: what the frontend read at submission against what the layer
@@ -1163,6 +1315,26 @@ private:
         if (mirror && images_cache && !pending_images.empty()) {
             CheckNewImages();
         }
+        if (executor) {
+            u64 runs = 0;
+            for (const auto& [what, count] : dispatch_results) {
+                runs += count;
+            }
+            LOG_INFO("Native", "dispatches run natively: {} sampled, {} programs the same as the "
+                               "layer, {} programs different, {} order-dependent",
+                     runs, dispatch_same_programs.size(), dispatch_different_programs.size(),
+                     dispatch_order_programs.size());
+            for (const auto& [what, count] : dispatch_results) {
+                LOG_INFO("Native", "dispatches:   {} {}", count, what);
+            }
+            u32 shown = 0;
+            for (const auto& [hash, diff] : dispatch_different_programs) {
+                if (shown++ < 8) {
+                    LOG_INFO("Native", "dispatches:   different: {:#018x} ({} times, up to {} bytes)",
+                             hash, diff.first, diff.second);
+                }
+            }
+        }
         if (images_cache) {
             LOG_INFO("Native", "modules: {} on the native device ({:.1f} MiB of SPIR-V), {} not in "
                                "the layer's shader cache, {} failed",
@@ -1251,6 +1423,7 @@ private:
 public:
     bool validate = true; // SOTC_NATIVE=shadow (else decode only: SOTC_NATIVE=frontend)
     MemoryMirror* mirror = nullptr; // N3b (shadow)
+    Executor* executor = nullptr;   // N4b (shadow)
     ImageCache* images_cache = nullptr; // N3c (shadow)
 
 private:
@@ -1303,6 +1476,21 @@ private:
     std::unordered_set<const translate::ImageBinding*> noted_images; // NoteUse'd descriptions
     // N4a: the layer's shader modules made on the native device, by permutation hash.
     std::unordered_set<u64> modules_seen;
+    // N4b: sampled dispatches run natively and compared with the layer's.
+    u32 awaiting_opcode = 0;
+    std::vector<u32> awaiting_compute;
+    std::array<u32, 3> awaiting_groups{};
+    u32 dispatches_since_sample = 0;
+    Clock::time_point last_sample{};
+    bool pending_dispatch = false;
+    u64 pending_hash = 0;
+    std::vector<Executor::Output> pending_outputs;
+    std::vector<std::vector<u8>> pending_before;
+    std::map<std::string, u64> dispatch_results;
+    std::map<u64, u64> dispatch_same_programs;
+    std::map<u64, u64> dispatch_order_programs;
+    bool pending_order_dependent = false;
+    std::map<u64, std::pair<u64, u64>> dispatch_different_programs; // count, most bytes differing
     std::unordered_map<u64, VkShaderModule> native_modules;
     u64 modules_missing = 0, modules_failed = 0, modules_bytes = 0;
     u64 images_same = 0, images_different = 0, images_gpu_written = 0, images_no_layer = 0,
@@ -1345,6 +1533,8 @@ void InstallFrontend() {
             g_frontend->mirror = MemoryMirror::Create(*device);
             if (g_frontend->mirror) {
                 g_frontend->images_cache = new ImageCache{*device, *g_frontend->mirror};
+                g_frontend->executor =
+                    new Executor{*device, *g_frontend->mirror, *g_frontend->images_cache};
                 gpu::SetCpuWriteObserver([](std::uint64_t address, std::uint64_t size) {
                     g_frontend->mirror->NoteCpuWrite(address, size);
                 });

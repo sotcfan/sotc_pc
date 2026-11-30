@@ -186,6 +186,8 @@ private:
     u64 mapped_vram_size_ = 0;
     bool sparse_mapped_vram_ = false;
     VkFence sparse_fence_ = VK_NULL_HANDLE;
+    u32 sparse_family_ = ~0u;           // a second family that binds sparse memory
+    VkQueue sparse_queue_ = VK_NULL_HANDLE;
     VkPhysicalDeviceMemoryProperties memory_properties_{};
     float max_anisotropy_ = 1.0f;
     bool has_min_lod_ = false;
