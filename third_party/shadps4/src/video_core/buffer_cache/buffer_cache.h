@@ -148,6 +148,11 @@ public:
         return gpu_modified_ranges.Intersects(addr, size) || readback_ranges.Intersects(addr, size);
     }
 
+    /// sotcport: the CPU wrote [address, +size) (4-byte aligned, up to 8 bytes) where the
+    /// tracking does not see it (through the backing): the arena gets the same bytes, in
+    /// recording order, if it holds that memory. GPU threads only.
+    void MirrorCpuWrite(VAddr address, const void* data, u32 size);
+
     /// sotcport (SOTC_VERIFY_BUFFERS=<n>, diagnostics): every n-th batch sync, compares the
     /// GPU's copy of up to 64 clean resident pages in memory the CPU writes with guest memory
     /// (waits for the GPU); logs the pages that differ with no CPU write known since (stale

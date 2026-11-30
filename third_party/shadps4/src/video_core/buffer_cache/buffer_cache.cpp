@@ -22,6 +22,7 @@
 
 #include <vk_mem_alloc.h>
 #include "perf_temp.h" // sotcport TEMP
+#include "hle/kernel/gpu_memory.h" // sotcport: DescribeAliases (SOTC_VERIFY_BUFFERS)
 #include "common/thread.h" // sotcport: the upload thread's name
 #include "diag/memory_types.h"
 #include "diag/toggles.h" // sotcport: F7 diagnostics
@@ -49,6 +50,29 @@ std::optional<u32> FindMemoryType(const vk::PhysicalDeviceMemoryProperties& prop
         }
     }
     return std::nullopt;
+}
+
+void BufferCache::MirrorCpuWrite(VAddr address, const void* data, u32 size) {
+    // sotcport: see Rasterizer::MirrorLabelWrite. Only where the arena holds the bytes already;
+    // elsewhere they are uploaded from guest memory once made resident.
+    if (((address | size) & 3) || size == 0 || size > 8) {
+        return;
+    }
+    const u64 first_block = address >> block_shift;
+    const u64 last_block = (address + size - 1) >> block_shift;
+    const Buffer* arena = address_space[first_block >> blocks_per_arena_page_shift];
+    if (!arena || address_space[last_block >> blocks_per_arena_page_shift] != arena) {
+        return;
+    }
+    bool resident = true;
+    resident_ranges.ForEachGap(first_block, last_block + 1, [&](u64, u64) { resident = false; });
+    if (!resident) {
+        return;
+    }
+    std::array<u32, 2> words{};
+    std::memcpy(words.data(), data, size);
+    runtime.UpdateBuffer(arena, arena->Offset(address),
+                         std::span<const u32>{words.data(), size / sizeof(u32)});
 }
 
 BufferCache::BufferCache(const Vulkan::Instance& instance_, Vulkan::Scheduler& scheduler_,
@@ -734,7 +758,8 @@ void BufferCache::VerifyBuffers() {
     std::vector<VAddr> pages;
     for (u32 tries = 0; tries < MaxPages * 8 && pages.size() < MaxPages; ++tries) {
         const VAddr page = granules[next() % granules.size()] + (next() % 512) * Page;
-        if (!memory->IsValidGpuMapping(page, Page) || IsRegionCpuModified(page, Page) ||
+        if (!memory->IsValidGpuMapping(page, Page) ||
+            hle::kernel::ClampToMapped(page, Page) != Page || IsRegionCpuModified(page, Page) ||
             IsRegionGpuModified(page, Page) ||
             std::ranges::find(pages, page) != pages.end()) {
             continue;
@@ -780,7 +805,8 @@ void BufferCache::VerifyBuffers() {
         if (async_tracking) {
             memory_tracker->SyncWrites(page, Page);
         }
-        if (IsRegionCpuModified(page, Page) || IsRegionGpuModified(page, Page)) {
+        if (IsRegionCpuModified(page, Page) || IsRegionGpuModified(page, Page) ||
+            hle::kernel::ClampToMapped(page, Page) != Page) { // unmapped meanwhile
             continue;
         }
         ++stale;
@@ -792,6 +818,15 @@ void BufferCache::VerifyBuffers() {
                             "+{:#x} ({:02x} vs {:02x}) with no CPU write known ({} stale of {} "
                             "checked, {} differing)",
                     page, first, gpu[first], guest[first], stale, checked, differing);
+        if (stale <= 30) {
+            u32 bytes = 0;
+            for (u32 i = 0; i < Page; ++i) {
+                bytes += gpu[i] != guest[i];
+            }
+            LOG_WARNING(Render, "  stale page {:#x}: {} bytes differ; {}; {}", page, bytes,
+                        tracker_page_manager->DescribePage(page),
+                        hle::kernel::DescribeAliases(page, Page));
+        }
     }
     if (calls % (interval * 50) == 0) {
         LOG_INFO(Render, "buffer verification: {} pages checked, {} differed, {} stale", checked,

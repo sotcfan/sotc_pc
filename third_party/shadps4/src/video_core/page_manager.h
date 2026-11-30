@@ -65,6 +65,8 @@ public:
     /// sotcport (SOTC_VERIFY_BUFFERS): the 2 MiB granules the CPU has written to (found by
     /// write faults or scans), as addresses.
     void WrittenGranules(std::vector<VAddr>& out) const;
+    /// sotcport (SOTC_VERIFY_BUFFERS): a page's watcher counts, hot state and host protection.
+    std::string DescribePage(VAddr addr) const;
     /// Statistics for the SOTC_PERF report.
     std::string AsyncTrackingReport(double seconds);
 

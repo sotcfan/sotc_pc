@@ -1193,6 +1193,31 @@ void PageManager::WaitTracked(u64 epoch) {
 #endif
 }
 
+std::string PageManager::DescribePage(VAddr addr) const {
+    const u64 page = addr >> PM_PAGE_BITS;
+    std::string text;
+    if (const auto* state = impl->cached_pages.find(page)) {
+        text = fmt::format("watchers w{} r{}{}", state->num_write_watchers, state->num_read_watchers,
+                           impl->IsHot(page) ? " hot" : "");
+    } else {
+        text = "no page state";
+    }
+    // The host protection, from /proc/self/maps (slow: diagnostics only).
+    if (FILE* maps = std::fopen("/proc/self/maps", "r")) {
+        char line[512];
+        while (std::fgets(line, sizeof(line), maps)) {
+            unsigned long lo, hi;
+            char perms[8];
+            if (std::sscanf(line, "%lx-%lx %7s", &lo, &hi, perms) == 3 && lo <= addr && addr < hi) {
+                text += fmt::format(", host {} [{:#x}-{:#x})", perms, lo, hi);
+                break;
+            }
+        }
+        std::fclose(maps);
+    }
+    return text;
+}
+
 void PageManager::WrittenGranules(std::vector<VAddr>& out) const {
     out.clear();
     for (u64 word = 0; word < g_ever_written.size(); ++word) {

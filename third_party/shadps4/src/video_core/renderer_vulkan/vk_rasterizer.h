@@ -123,6 +123,14 @@ public:
     /// stream. Called after reading guest memory (stage A registers before writing it).
     void RewindShadowWrites(VAddr address, u8* data, u64 size);
 
+    /// sotcport: a fence or label the command processor writes into guest memory as the GPU
+    /// would (EVENT_WRITE_EOP/EOS), through the backing: the GPU's copy of that memory gets the
+    /// same value in order with the recorded work (a shader reading the label sees it, as on
+    /// the console; before, the arena kept the old value: SOTC_VERIFY_BUFFERS found ~0.5% of the
+    /// clean pages it sampled stale, every one holding labels). From the GPU threads only (else
+    /// nothing is done: the bytes are not tracked either way). SOTC_NO_LABEL_MIRROR=1 turns it off.
+    static void MirrorLabelWrite(void* address, u64 data, u32 bytes);
+
     void FillBuffer(VAddr address, u32 num_bytes, u32 value, bool is_gds);
     void CopyBuffer(VAddr dst, VAddr src, u32 num_bytes, bool dst_gds, bool src_gds);
     u32 ReadDataFromGds(u32 gsd_offset);

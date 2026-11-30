@@ -1889,6 +1889,16 @@ bool Rasterizer::PostWriteData(VAddr address, const void* data, u32 bytes) {
     return true;
 }
 
+void Rasterizer::MirrorLabelWrite(void* address, u64 data, u32 bytes) {
+    static const bool disabled = std::getenv("SOTC_NO_LABEL_MIRROR") != nullptr;
+    Rasterizer* self = g_srt_rasterizer;
+    if (disabled || !self || !self->IsGpuSideThread() ||
+        !self->IsMapped(reinterpret_cast<VAddr>(address), bytes)) {
+        return;
+    }
+    self->buffer_cache.MirrorCpuWrite(reinterpret_cast<VAddr>(address), &data, bytes);
+}
+
 bool Rasterizer::PostEosFence(const AmdGpu::PM4CmdEventWriteEos& packet) {
     if (!PostFencesOnStageB()) {
         return false;
@@ -1902,6 +1912,7 @@ bool Rasterizer::PostEosFence(const AmdGpu::PM4CmdEventWriteEos& packet) {
             eos.SignalFence([](void* address, u64 data, u32 num_bytes) {
                 auto* memory = Core::Memory::Instance();
                 ASSERT(memory->TryWriteBacking(address, &data, num_bytes));
+                MirrorLabelWrite(address, data, num_bytes); // sotcport
                 perf::NoteLabelWrite(reinterpret_cast<u64>(address), num_bytes); // sotcport TEMP
             });
         },
