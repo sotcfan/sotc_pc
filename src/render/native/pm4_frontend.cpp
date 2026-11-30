@@ -277,6 +277,28 @@ public:
         Report();
     }
 
+    void NewModule(u64 hash, u64 permutation) {
+        std::vector<u32> spirv;
+        if (!gpu::LoadLayerSpirv(hash, permutation, spirv)) {
+            ++modules_missing;
+            return;
+        }
+        vk::Device& device = *vk::Device::Get();
+        const VkShaderModuleCreateInfo info{
+            .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+            .codeSize = spirv.size() * 4,
+            .pCode = spirv.data(),
+        };
+        VkShaderModule module = VK_NULL_HANDLE;
+        if (device.api().vkCreateShaderModule(device.handle(), &info, nullptr, &module) !=
+            VK_SUCCESS) {
+            ++modules_failed;
+            return;
+        }
+        native_modules.emplace(permutation, module);
+        modules_bytes += spirv.size() * 4;
+    }
+
     // A draw or dispatch the layer ran without choosing a pipeline: what kind (draws: CB mode and
     // primitive type; dispatches: the program).
     void NoPipeline() {
@@ -288,8 +310,17 @@ public:
 
     // The layer chose the pipeline of the draw or dispatch compared last.
     void OnLayerPipeline(const u64* layer, const u32* const* layer_flats,
-                         const u32* layer_flat_dwords) {
+                         const u32* layer_flat_dwords, const u64* permutations) {
         std::scoped_lock lock{mutex};
+        // N4a: each new program permutation: its SPIR-V from the layer's shader cache, made into
+        // a module on the native device (the native renderer runs the layer's own shaders).
+        if (images_cache) {
+            for (u32 stage = 0; stage < 7; ++stage) {
+                if (layer[stage] && modules_seen.insert(permutations[stage]).second) {
+                    NewModule(layer[stage], permutations[stage]);
+                }
+            }
+        }
         if (!awaiting_pipeline) {
             return;
         }
@@ -1132,6 +1163,10 @@ private:
             CheckNewImages();
         }
         if (images_cache) {
+            LOG_INFO("Native", "modules: {} on the native device ({:.1f} MiB of SPIR-V), {} not in "
+                               "the layer's shader cache, {} failed",
+                     native_modules.size(), modules_bytes / double(1 << 20), modules_missing,
+                     modules_failed);
             LOG_INFO("Native",
                      "images: {} on the native device ({:.0f} MiB); checked against the layer: {} "
                      "same ({} only on the second try), {} different (first {:#x}), {} hold GPU "
@@ -1265,6 +1300,10 @@ private:
     std::unordered_set<u64> seen_images; // identities of the distinct images (since start)
     std::vector<translate::ImageBinding> pending_images; // N3c-2: new, to make and check
     std::unordered_set<const translate::ImageBinding*> noted_images; // NoteUse'd descriptions
+    // N4a: the layer's shader modules made on the native device, by permutation hash.
+    std::unordered_set<u64> modules_seen;
+    std::unordered_map<u64, VkShaderModule> native_modules;
+    u64 modules_missing = 0, modules_failed = 0, modules_bytes = 0;
     u64 images_same = 0, images_different = 0, images_gpu_written = 0, images_no_layer = 0,
         images_failed = 0, images_first_different = 0, images_changing = 0;
     u64 images_mirror_stale = 0, images_layer_behind = 0; // of the different ones
@@ -1323,8 +1362,9 @@ void InstallFrontend() {
             g_frontend->OnLayerPacket(packet, queue);
         });
         gpu::SetPipelineObserver([](const std::uint64_t* hashes, const std::uint32_t* const* flats,
-                                    const std::uint32_t* flat_dwords) {
-            g_frontend->OnLayerPipeline(hashes, flats, flat_dwords);
+                                    const std::uint32_t* flat_dwords,
+                                    const std::uint64_t* permutations) {
+            g_frontend->OnLayerPipeline(hashes, flats, flat_dwords, permutations);
         });
         gpu::SetProgramObserver([](std::uint64_t hash, const void* walker, std::uint32_t dwords,
                                    const void* info) {

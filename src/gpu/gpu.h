@@ -76,9 +76,11 @@ std::uint32_t CurrentQueue();
 // hardware stage (fragment, vertex, geometry, export, hull, local, compute; 0 = not used).
 // Also each stage's flattened user data as the layer computed it (`flats[stage]`, `flat_dwords`
 // dwords: the user data registers, then what the SRT walk read).
+// `permutations`: each stage's permutation hash (LoadLayerSpirv).
 using PipelineObserver = void (*)(const std::uint64_t* program_hashes,
                                   const std::uint32_t* const* flats,
-                                  const std::uint32_t* flat_dwords);
+                                  const std::uint32_t* flat_dwords,
+                                  const std::uint64_t* permutations);
 void SetPipelineObserver(PipelineObserver observer);
 // `observer` gets each program the GPU layer compiles or loads: its OrbShdr hash, its SRT walker
 // (Shader::PFN_SrtWalker: walker(user_data, flat_out, read_log) fills the flattened user data
@@ -87,6 +89,9 @@ void SetPipelineObserver(PipelineObserver observer);
 using ProgramObserver = void (*)(std::uint64_t hash, const void* walker,
                                  std::uint32_t flat_dwords, const void* info);
 void SetProgramObserver(ProgramObserver observer);
+// The SPIR-V the GPU layer compiled for program `hash`, permutation `permutation` (from the
+// pipeline observer), from its shader cache. False when it is not there.
+bool LoadLayerSpirv(std::uint64_t hash, std::uint64_t permutation, std::vector<std::uint32_t>& out);
 // `observer` gets every range of game memory the CPU wrote that the GPU layer tracks (a write
 // fault or a tracking scan), from the thread that found it. Set before the game starts.
 using CpuWriteObserver = void (*)(std::uint64_t address, std::uint64_t size);

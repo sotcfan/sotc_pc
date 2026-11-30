@@ -50,6 +50,11 @@ public:
                     vk::ShaderModule module, SerializationSupport& sdata, bool preloading);
     ~ComputePipeline();
 
+    /// sotcport: the permutation hash of its program (the native renderer loads its SPIR-V).
+    [[nodiscard]] u64 PermutationHash() const noexcept {
+        return compute_key.value;
+    }
+
 private:
     ComputePipelineKey compute_key;
 };

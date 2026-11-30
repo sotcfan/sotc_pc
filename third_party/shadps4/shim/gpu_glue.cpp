@@ -32,6 +32,8 @@
 
 #include "common/logging/log.h"
 #include "shader_recompiler/info.h"
+#include "common/hash.h"
+#include "video_core/cache_storage.h"
 #include "common/path_util.h"
 #include "core/address_space.h"
 #include "core/libraries/kernel/process.h"
@@ -1146,6 +1148,25 @@ void SetPipelineObserver(PipelineObserver observer) {
 
 void SetProgramObserver(ProgramObserver observer) {
     AmdGpu::g_program_observer = reinterpret_cast<AmdGpu::ProgramObserver>(observer);
+}
+
+bool LoadLayerSpirv(std::uint64_t hash, std::uint64_t permutation,
+                    std::vector<std::uint32_t>& out) {
+    // The permutation hash is HashCombine(program hash, index) (PipelineCache::GetProgram); the
+    // cache stores the SPIR-V as "<hash>_<index>" (RegisterShaderBinary).
+    for (u64 index = 0; index < 8; ++index) {
+        if (HashCombine(hash, index) != permutation) {
+            continue;
+        }
+        if (!Storage::DataBase::Instance().IsOpened()) {
+            return false;
+        }
+        out.clear();
+        Storage::DataBase::Instance().Load(Storage::BlobType::ShaderBinary,
+                                           fmt::format("{:#018x}_{}", hash, index), out);
+        return !out.empty();
+    }
+    return false;
 }
 
 void SetCpuWriteObserver(CpuWriteObserver observer) {

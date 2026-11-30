@@ -1571,17 +1571,27 @@ void Rasterizer::PostPacket(PacketKind kind, const Pipeline* pipeline, bool is_i
         std::array<u64, 7> hashes{};
         std::array<const u32*, 7> flats{};
         std::array<u32, 7> flat_dwords{};
-        for (const Shader::Info* info : pipeline->GetStages()) {
+        std::array<u64, 7> permutations{};
+        const auto stages = pipeline->GetStages();
+        for (size_t i = 0; i < stages.size(); ++i) {
+            const Shader::Info* info = stages[i];
             if (info) {
                 const u32 stage = static_cast<u32>(info->hw_stage);
                 hashes[stage] = info->pgm_hash;
+                permutations[stage] =
+                    pipeline->IsCompute()
+                        ? static_cast<const ComputePipeline*>(pipeline)->PermutationHash()
+                        : static_cast<const GraphicsPipeline*>(pipeline)
+                              ->GetGraphicsKey()
+                              .stage_hashes[i];
                 const auto flat = info->FlatUserData();
                 flats[stage] = flat.data();
                 flat_dwords[stage] = static_cast<u32>(
                     std::min<size_t>(flat.size(), info->srt_info.flattened_bufsize_dw));
             }
         }
-        AmdGpu::g_pipeline_observer(hashes.data(), flats.data(), flat_dwords.data());
+        AmdGpu::g_pipeline_observer(hashes.data(), flats.data(), flat_dwords.data(),
+                                    permutations.data());
     }
     auto& dirty = liverpool->reg_dirty;
     const bool full = !pipe_synced;

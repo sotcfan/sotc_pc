@@ -28,8 +28,9 @@ inline SubmitObserver g_submit_observer = nullptr;
 // Export, Hull, Local, Compute; 0 = not used). Validation of the native renderer.
 // Also each stage's flattened user data as the command processor computed it for this draw
 // (Shader::Info::FlatUserData: the user data registers, then what the SRT walk read).
+// `permutations`: each stage's permutation hash (what LoadLayerSpirv takes).
 using PipelineObserver = void (*)(const u64* program_hashes, const u32* const* flats,
-                                  const u32* flat_dwords);
+                                  const u32* flat_dwords, const u64* permutations);
 inline PipelineObserver g_pipeline_observer = nullptr;
 
 // sotcport: called when the command processor gets a program it did not have (its thread): the
