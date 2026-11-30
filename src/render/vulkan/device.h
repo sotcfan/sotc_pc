@@ -96,7 +96,21 @@ namespace render::vk {
     X(vkWaitForFences)                                                                            \
     X(vkResetFences)                                                                              \
     X(vkQueueBindSparse)                                                                          \
-    X(vkUnmapMemory)
+    X(vkUnmapMemory)                                                                              \
+    X(vkResetDescriptorPool)                                                                      \
+    X(vkCmdDrawIndirect)                                                                          \
+    X(vkCmdWriteBufferMarkerAMD)                                                                  \
+    X(vkCmdDispatchIndirect)                                                                      \
+    X(vkCmdSetViewport)                                                                           \
+    X(vkCmdSetScissor)                                                                            \
+    X(vkCmdSetBlendConstants)                                                                     \
+    X(vkCmdSetDepthBias)                                                                          \
+    X(vkCmdSetDepthBounds)                                                                        \
+    X(vkCmdSetStencilCompareMask)                                                                 \
+    X(vkCmdSetStencilWriteMask)                                                                   \
+    X(vkCmdSetStencilReference)                                                                   \
+    X(vkCmdDrawIndexedIndirect)                                                                   \
+    X(vkGetFenceStatus)
 
 struct Api {
 #define RENDER_VK_DECLARE(name) PFN_##name name = nullptr;
@@ -167,6 +181,10 @@ public:
 
     // Records commands with `record`, submits them to the compute queue and waits for them.
     bool Run(const std::function<void(VkCommandBuffer)>& record);
+    // The work queue's family (command pools of one's own) and a submission to it that does not
+    // wait (`fence` signals when the work is done).
+    u32 QueueFamily() const { return queue_family_; }
+    bool Submit(VkCommandBuffer cmd, VkFence fence);
 
 private:
     bool Initialize();

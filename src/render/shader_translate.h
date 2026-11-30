@@ -319,7 +319,8 @@ bool TranslateCompute(const ComputeProgram& program, TranslatedProgram& out, std
 // The bindings of a program the GPU layer compiled, for the draw or dispatch it is choosing the
 // pipeline of: its Shader::Info (from gpu::SetPipelineObserver) with the flattened user data the
 // layer just computed. Only from inside the pipeline observer.
-void DescribeLayerProgram(const void* info, TranslatedProgram& out);
+// `light`: without the diagnostics (TranslatedProgram::flatbuf_reads), for the executor.
+void DescribeLayerProgram(const void* info, TranslatedProgram& out, bool light = false);
 // The size of the global image table the layer's bindless shaders index (Shader::
 // BINDLESS_IMAGE_TABLE_SIZE).
 u32 BindlessTableSize();

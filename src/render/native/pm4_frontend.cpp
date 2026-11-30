@@ -318,6 +318,19 @@ public:
     }
 
     void MeasureState(const u64* permutations, const void* const* infos) {
+        translate::TranslatedDraw draw;
+        u64 hash = 0;
+        if (BuildState(permutations, infos, draw, hash)) {
+            frame_pipelines.insert(hash);
+            all_pipelines.insert(hash);
+        }
+    }
+
+    // A draw's state from the layer's live registers (cached by the registers it depends on),
+    // and the hash of what a graphics pipeline depends on (the rest is dynamic state or
+    // bindings). False when the draw is not one the executor runs.
+    bool BuildState(const u64* permutations, const void* const* infos,
+                    translate::TranslatedDraw& draw, u64& hash) {
         const auto start = Clock::now();
         // The layer's live register file (its values are the draw's; TranslateDraw writes the
         // draw packet's values into it again, the same ones).
@@ -340,7 +353,6 @@ public:
             state_scratch.indirect_args = {1, 1, 0, 0, 0}; // the pipeline does not depend on them
         }
         const auto read = Clock::now();
-        translate::TranslatedDraw draw;
         std::string error;
         const auto cached = state_cache.find(key);
         const bool hit = cached != state_cache.end();
@@ -360,10 +372,9 @@ public:
         ++stats.state_draws;
         if (!ok || !draw.skipped.empty()) {
             ++stats.state_skipped;
-            return;
+            return false;
         }
-        // What a graphics pipeline depends on (the rest is dynamic state or bindings).
-        u64 hash = permutations[Vertex] * 31 + permutations[Fragment];
+        hash = permutations[Vertex] * 31 + permutations[Fragment];
         const auto mix = [&](u64 value) { hash = (hash ^ value) * 0x100000001B3ull; };
         mix(draw.topology);
         mix(draw.patch_points);
@@ -388,8 +399,79 @@ public:
         mix(draw.depth.back.fail_op | draw.depth.back.pass_op << 3 |
             draw.depth.back.depth_fail_op << 6 | draw.depth.back.compare_op << 9);
         mix(draw.logic_op_enable | draw.logic_op << 1);
-        frame_pipelines.insert(hash);
-        all_pipelines.insert(hash);
+        mix(draw.patch_points ? draw.tcs_spirv.size() : 0); // rect lists' own tessellation shaders
+        return true;
+    }
+
+    // N4d-3 (SOTC_NATIVE_RUN=1): every draw and dispatch the layer runs is recorded natively
+    // too, off-screen, in batches nothing waits for.
+    void RecordNative(const u64* layer, const u64* permutations, const void* const* infos) {
+        const auto start = Clock::now();
+        // The mirror is brought up to date before each batch is submitted (Executor::before_submit).
+        std::string result;
+        if (!awaiting_draw) {
+            if ((awaiting_opcode != op::DispatchDirect && awaiting_opcode != op::DispatchIndirect) ||
+                !layer[Compute]) {
+                ++run_results["skip: not a dispatch"];
+                return;
+            }
+            if (skip_programs.contains(layer[Compute])) {
+                ++run_results["skip: listed in SOTC_NATIVE_SKIP"];
+                return;
+            }
+            translate::TranslatedProgram program;
+            translate::DescribeLayerProgram(infos[Compute], program, true);
+            Executor::Dispatch dispatch;
+            dispatch.stage = {&program, permutations[Compute], {}};
+            dispatch.groups = awaiting_groups;
+            dispatch.lds_bytes = ((awaiting_compute[0x13] >> 15) & 0x1FF) * 128 * 4;
+            if (awaiting_opcode == op::DispatchIndirect) {
+                // DISPATCH_INDIRECT: on the graphics queue a data offset from the SET_BASE
+                // address; on a compute queue the address itself (PM4CmdDispatchIndirect's two
+                // layouts).
+                dispatch.indirect_args =
+                    gpu::CurrentQueue() == 0
+                        ? gpu::ReadIndirectArgsAddress() + awaiting_packet[1]
+                        : (u64{awaiting_packet[1]} | (u64{awaiting_packet[2] & 0xFFFF} << 32));
+            }
+            const auto described = Clock::now();
+            result = executor->RecordDispatch(dispatch);
+            stats.run_describe_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(described - start).count();
+        } else {
+            if (!layer[Vertex] || layer[Geometry] || layer[Hull] || layer[Local] || layer[Export]) {
+                ++run_results["skip: shader stages"];
+                return;
+            }
+            const u32 opcode = (awaiting_packet[0] >> 8) & 0xFF;
+            const bool indirect = opcode == op::DrawIndirect || opcode == op::DrawIndexIndirect;
+            if (!indirect && opcode != op::DrawIndex2 && opcode != op::DrawIndexOffset2 &&
+                opcode != op::DrawIndexAuto) {
+                ++run_results["skip: draw packet"];
+                return;
+            }
+            translate::TranslatedDraw draw;
+            u64 hash = 0;
+            if (!BuildState(permutations, infos, draw, hash)) {
+                ++run_results["skip: state"];
+                return;
+            }
+            translate::TranslatedProgram vs, ps;
+            translate::DescribeLayerProgram(infos[Vertex], vs, true);
+            Executor::Draw job;
+            job.state = &draw;
+            job.vertex = {&vs, permutations[Vertex], {}};
+            if (infos[Fragment]) {
+                translate::DescribeLayerProgram(infos[Fragment], ps, true);
+                job.fragment = {&ps, permutations[Fragment], {}};
+            }
+            const auto described = Clock::now();
+            result = executor->RecordDraw(
+                job, hash, indirect ? gpu::ReadIndirectArgsAddress() + awaiting_packet[1] : 0);
+            stats.run_describe_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(described - start).count();
+        }
+        ++run_results[result.empty() ? "recorded" : result.substr(0, result.find(" 0x"))];
+        stats.run_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+        ++stats.run_items;
     }
 
     // Inputs of a stage: what the layer's GPU wrote comes back into game memory (and so the
@@ -711,12 +793,17 @@ public:
             return;
         }
         // N4b: now and then, the dispatch whose pipeline the layer just chose runs natively.
-        if (executor && !awaiting_draw && awaiting_opcode == op::DispatchDirect &&
+        if (executor && !run_native && !awaiting_draw && awaiting_opcode == op::DispatchDirect &&
             layer[Compute] && ++dispatches_since_sample >= 499 &&
             Clock::now() - last_sample > std::chrono::milliseconds(50)) {
             dispatches_since_sample = 0;
             last_sample = Clock::now();
             SampleDispatch(layer[Compute], permutations[Compute], infos[Compute]);
+        }
+        if (run_native) {
+            RecordNative(layer, permutations, infos);
+            awaiting_pipeline = false;
+            return;
         }
         // N4d (SOTC_NATIVE_STATE=1): the fixed function state of every draw, as the executor
         // will need it, timed, and the distinct pipelines it makes.
@@ -1572,8 +1659,8 @@ private:
                  (total_image_bytes += stats.distinct_image_bytes) / double(1 << 20), total_tiled += stats.distinct_tiled,
                  total_no_detiler += stats.distinct_no_detiler, total_block += stats.distinct_block,
                  total_storage += stats.distinct_storage, total_depth += stats.distinct_depth);
-        if (mirror && images_cache && !pending_images.empty()) {
-            CheckNewImages();
+        if (mirror && images_cache && !pending_images.empty() && !run_native) {
+            CheckNewImages(); // validation: not while recording continuously (it frees uploads)
         }
         if (executor) {
             u64 runs = 0;
@@ -1598,6 +1685,23 @@ private:
                              hash, diff.first, diff.second);
                 }
             }
+        }
+        if (run_native && executor) {
+            executor->SubmitBatch();
+            const auto& c = executor->counters;
+            LOG_INFO("Native",
+                     "run: {} items recorded natively, {:.2f} us an item ({:.2f} us of it "
+                     "describing), {:.1f} ms/s; {} batches, {} pipelines made, {} uploads, {} "
+                     "waits for the GPU",
+                     stats.run_items,
+                     stats.run_items ? stats.run_ns / 1e3 / stats.run_items : 0.0,
+                     stats.run_items ? stats.run_describe_ns / 1e3 / stats.run_items : 0.0,
+                     stats.run_ns / 1e6 / seconds, c.batches, c.pipelines_made, c.uploads,
+                     c.waits);
+            for (const auto& [what, count] : run_results) {
+                LOG_INFO("Native", "run:   {} {}", count, what);
+            }
+            run_results.clear();
         }
         if (measure_state && stats.state_draws) {
             LOG_INFO("Native",
@@ -1702,6 +1806,7 @@ private:
         u64 waits_on_registers = 0, unresolved_gpu_label = 0, unresolved_cpu_label = 0;
         u64 speculative_same = 0, speculative_different = 0, walk_faults = 0;
         u64 state_draws = 0, state_skipped = 0, state_ns = 0, state_read_ns = 0, state_hits = 0;
+        u64 run_items = 0, run_ns = 0, run_describe_ns = 0;
         double lead_us = 0, resolve_us = 0;
         u64 buffer_bindings = 0, buffer_bytes = 0, huge_buffers = 0;
         u64 largest_size = 0, largest_address = 0;
@@ -1721,6 +1826,7 @@ public:
     MemoryMirror* mirror = nullptr; // N3b (shadow)
     Executor* executor = nullptr;   // N4b (shadow)
     bool measure_state = false;     // N4d (SOTC_NATIVE_STATE=1)
+    bool run_native = false;        // N4d-3 (SOTC_NATIVE_RUN=1)
     ImageCache* images_cache = nullptr; // N3c (shadow)
 
 private:
@@ -1795,6 +1901,12 @@ private:
     translate::DrawState state_scratch;
     std::unordered_set<u64> frame_pipelines, all_pipelines;
     std::unordered_map<u64, translate::TranslatedDraw> state_cache; // by register key
+public:
+    // SOTC_NATIVE_SKIP=<hash,hash...>: programs the continuous recording leaves out (diagnostics:
+    // shaders that wait on the GPU for values the native renderer does not write yet).
+    std::unordered_set<u64> skip_programs;
+private:
+    std::map<std::string, u64> run_results;
     std::map<std::string, u64> draw_results;
     std::map<u64, u64> draw_same_programs;
     std::map<u64, std::pair<u64, u64>> draw_different_programs;
@@ -1835,6 +1947,16 @@ void InstallFrontend() {
     g_frontend = new Frontend{};
     g_frontend->validate = name == "shadow";
     g_frontend->measure_state = std::getenv("SOTC_NATIVE_STATE") != nullptr;
+    g_frontend->run_native = std::getenv("SOTC_NATIVE_RUN") != nullptr;
+    if (const char* list = std::getenv("SOTC_NATIVE_SKIP")) {
+        for (char* end = nullptr;; list = end + (*end == ',')) {
+            const u64 hash = std::strtoull(list, &end, 16);
+            if (end == list) {
+                break;
+            }
+            g_frontend->skip_programs.insert(hash);
+        }
+    }
     crash::AddAccessFaultHandler(WalkFaultHandler, 1000); // after the GPU layer's own
     if (g_frontend->validate) {
         g_frontend->StartResolver();
@@ -1845,6 +1967,9 @@ void InstallFrontend() {
                 g_frontend->images_cache = new ImageCache{*device, *g_frontend->mirror};
                 g_frontend->executor =
                     new Executor{*device, *g_frontend->mirror, *g_frontend->images_cache};
+                g_frontend->executor->before_submit = [] { g_frontend->mirror->Flush(); };
+                const char* run = std::getenv("SOTC_NATIVE_RUN");
+                g_frontend->executor->record_only = run && std::string{run} == "record";
                 gpu::SetCpuWriteObserver([](std::uint64_t address, std::uint64_t size) {
                     g_frontend->mirror->NoteCpuWrite(address, size);
                 });

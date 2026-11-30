@@ -1,7 +1,9 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <map>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -59,6 +61,9 @@ public:
         Stage stage;
         std::array<u32, 3> groups{}; // workgroups
         u32 lds_bytes = 0;           // shared memory per workgroup
+        // DISPATCH_INDIRECT: the game address of the workgroup counts (3 dwords) the GPU wrote;
+        // 0 for a direct dispatch. Continuous recording only.
+        u64 indirect_args = 0;
     };
     // Runs `dispatch` and waits for it. Returns "" or why it was not run ("skip: ...") or failed
     // ("error: ...").
@@ -86,6 +91,25 @@ private:
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
     struct Binder;
+    // A batch of continuously recorded work: its command buffer, descriptor pool, ring of small
+    // data (flatbufs, shared memory) and what its uploads made, freed when its fence signals.
+    struct Batch {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkFence fence = VK_NULL_HANDLE;
+        VkDescriptorPool descriptors = VK_NULL_HANDLE;
+        vk::HostBuffer ring;
+        u64 ring_head = 0;
+        bool recording = false, in_flight = false;
+        u32 items = 0;
+        std::vector<vk::HostBuffer> temporary;
+        std::vector<VkDescriptorPool> temporary_pools;
+    };
+    bool Allocate(Binder& binder, u64 size, VkDescriptorBufferInfo& info, u8*& data);
+    // The batch being recorded (begun if none is), or null when none could be.
+    Batch* CurrentBatch();
+    VkDescriptorSet BatchSet(Batch& batch, VkDescriptorSetLayout layout);
+    void WriteSet(Binder& binder, VkDescriptorSet set);
     VkShaderModule Module(const translate::TranslatedProgram& program, u64 permutation,
                           std::string& error);
     // Adds one stage's resources to `binder` (as Rasterizer::BindBuffers and BindTextures do).
@@ -96,6 +120,13 @@ private:
                  VkDescriptorSet& set);
     bool MakeLayout(VkDescriptorSetLayout set_layout, VkShaderStageFlags push_stages,
                     VkPipelineLayout& layout);
+    // A draw's graphics pipeline, its fixed function state baked in (the color write masks
+    // dynamic, when the device can).
+    VkPipeline GraphicsPipeline(const translate::TranslatedDraw& draw, const Draw& d,
+                                VkPipelineLayout layout, std::span<const VkFormat> formats,
+                                std::span<const VkPipelineColorBlendAttachmentState> blends,
+                                VkFormat depth_format, bool stencil,
+                                std::vector<VkShaderModule>& aux_modules, std::string& error);
     bool EnsureTable();
     bool EnsurePageTable();
     VkImageView View(const void* entry, const translate::ImageBinding& binding);
@@ -119,6 +150,50 @@ private:
     // pointing into the mirror) and fault buffer (a bit per page).
     vk::HostBuffer page_table, fault_buffer;
     u64 page_table_mirror_size = 0; // the mirror's size when the table was filled
+
+    // Continuous recording.
+    std::array<Batch, 3> batches;
+    u32 batch_index = 0;
+    struct GraphicsEntry {
+        VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        std::vector<VkShaderModule> aux_modules;
+    };
+    std::unordered_map<u64, GraphicsEntry> graphics_pipelines; // by state key
+    std::map<std::vector<u32>, VkImageView> target_views;       // attachment views
+    // Progress markers: after each item the GPU writes its serial (VK_AMD_buffer_marker), and the
+    // last items' descriptions are kept: when the device is lost, which item it stopped at.
+    vk::HostBuffer marker;
+    u64 serial = 0;
+    struct ItemNote {
+        u64 serial = 0, hash = 0, address = 0;
+        u32 count = 0, instances = 0;
+        bool draw = false, indirect = false;
+    };
+    std::array<ItemNote, 4096> notes{};
+    bool lost = false;
+    void Mark(VkCommandBuffer cmd, const ItemNote& note);
+    void ReportLost();
+
+public:
+    // --- continuous recording (N4d): work recorded into batches, nothing waited for --------------
+    std::string RecordDispatch(const Dispatch& dispatch);
+    // `state_key`: what the pipeline depends on (the frontend's state cache key); `indirect_args`:
+    // the game address of an indirect draw's arguments (0: a direct draw).
+    std::string RecordDraw(const Draw& draw, u64 state_key, u64 indirect_args);
+    // Submits the batch being recorded (if any).
+    void SubmitBatch();
+    // Called right before a batch is submitted (the memory mirror is brought up to date then:
+    // the batch's work reads it when it runs).
+    std::function<void()> before_submit;
+    // Record only (SOTC_NATIVE_RUN=record): batches are recorded and dropped, never submitted —
+    // the CPU's cost measured without running anything on the GPU.
+    bool record_only = false;
+    struct Counters {
+        u64 items = 0, batches = 0, pipelines_made = 0, uploads = 0, waits = 0;
+    };
+    Counters counters;
 };
 
 } // namespace render::native

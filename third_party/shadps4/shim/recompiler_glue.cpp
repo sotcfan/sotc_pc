@@ -256,6 +256,9 @@ static void FillSampler(SamplerBinding& out, const AmdGpu::Sampler& sampler, boo
 
 // The resources of a translated stage, in the recompiler's binding order (buffers, images,
 // samplers), with what the native renderer needs to provide each, and its flattened user data.
+// DescribeLayerProgram's light mode: no log of the SRT walk's reads (diagnostics only).
+thread_local bool t_fill_light = false;
+
 static void FillBindings(const Shader::Info& info, TranslatedProgram& out) {
     out.flatbuf = info.flattened_ud_buf;
     // Dwords the GPU wrote are left to the GPU by the walk (Info::srt_patches) and are stale in
@@ -268,7 +271,7 @@ static void FillBindings(const Shader::Info& info, TranslatedProgram& out) {
         }
     }
     out.flatbuf_reads.clear();
-    if (info.srt_info.walker_func) {
+    if (info.srt_info.walker_func && !t_fill_light) {
         // The walk again, for its log of reads (Info::RefreshFlatBuf keeps it to itself).
         static std::vector<u64> log(Shader::SrtReadLogSize);
         std::vector<u32> scratch(info.flattened_ud_buf.size());
@@ -1097,10 +1100,12 @@ bool TranslateDraw(const DrawState& state, const u32* packet, TranslatedDraw& ou
     return true;
 }
 
-void DescribeLayerProgram(const void* info, TranslatedProgram& out) {
+void DescribeLayerProgram(const void* info, TranslatedProgram& out, bool light) {
     const auto& program = *static_cast<const Shader::Info*>(info);
     out.hash = program.pgm_hash;
+    t_fill_light = light;
     FillBindings(program, out);
+    t_fill_light = false;
 }
 
 u32 BindlessTableSize() {

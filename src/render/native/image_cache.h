@@ -54,6 +54,13 @@ public:
     void RecordReadback(VkCommandBuffer cmd, const Entry& entry, const vk::HostBuffer& out);
     // Frees the temporary objects of the uploads recorded so far (after their work finished).
     void Release();
+    // Hands them to the caller instead (continuous recording frees them with its batch).
+    void TakeTemporaries(std::vector<vk::HostBuffer>& buffers, std::vector<VkDescriptorPool>& pools) {
+        buffers.insert(buffers.end(), temporary.begin(), temporary.end());
+        pools.insert(pools.end(), this->pools.begin(), this->pools.end());
+        temporary.clear();
+        this->pools.clear();
+    }
 
     u64 Images() const {
         return entries.size();

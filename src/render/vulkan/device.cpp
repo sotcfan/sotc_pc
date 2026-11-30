@@ -30,6 +30,7 @@ constexpr const char* WantedExtensions[] = {
     "VK_AMD_shader_explicit_vertex_parameter",
     "VK_AMD_shader_image_load_store_lod",
     "VK_AMD_shader_trinary_minmax",
+    "VK_AMD_buffer_marker", // the executor's progress markers (which item a hang stopped at)
     "VK_AMD_gcn_shader",
     // Draws, as the GPU layer renders them: clip space z in [-w, w], no depth clipping, the
     // last vertex provoking, depth ranges outside [0, 1].
@@ -520,6 +521,21 @@ bool Device::BindSparse(std::span<const VkSparseBufferMemoryBindInfo> binds) {
         return false;
     }
     return api_.vkWaitForFences(device_, 1, &sparse_fence_, VK_TRUE, ~0ull) == VK_SUCCESS;
+}
+
+bool Device::Submit(VkCommandBuffer cmd, VkFence fence) {
+    std::scoped_lock lock{g_queue_mutex};
+    const VkSubmitInfo submit{
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &cmd,
+    };
+    if (const VkResult result = api_.vkQueueSubmit(queue_, 1, &submit, fence);
+        result != VK_SUCCESS) {
+        LOG_ERROR("NativeVk", "vkQueueSubmit: {}", ResultName(result));
+        return false;
+    }
+    return true;
 }
 
 bool Device::Run(const std::function<void(VkCommandBuffer)>& record) {
