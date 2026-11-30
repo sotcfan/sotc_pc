@@ -148,6 +148,7 @@ DEFAULTS = {
     "async_shaders": True,
     "draw_pipe": True,
     "async_readback": True,
+    "fast_cpu_path": False,
     "mangohud": False,
     # Advanced
     "extra_env": "",
@@ -259,6 +260,13 @@ def game_environment(s, native="1920x1080"):
         env["SOTC_DRAW_PIPE"] = "1"
     if s["async_readback"]:
         env["SOTC_ASYNC_READBACK"] = "1"
+    if s["fast_cpu_path"] and s["draw_pipe"]:
+        # The options measured together in 2026-11 (OPTIONS.md): +50% in the forest on a
+        # Ryzen 7 9700X with a Radeon RX 7900 XT (Linux 6.7 or later for the write tracking).
+        for key in ("SOTC_BATCH_SYNC", "SOTC_BATCH_READS", "SOTC_BDA_BUFFERS", "SOTC_BDA_FORMATTED",
+                    "SOTC_BINDLESS_IMAGES", "SOTC_ASYNC_WRITE_TRACKING", "SOTC_LEAN_DRAWS",
+                    "SOTC_ASYNC_SUBMIT", "SOTC_ASYNC_BATCH_UPLOAD"):
+            env[key] = "1"
     if s["mangohud"]:
         env["MANGOHUD"] = "1"  # MangoHud's implicit Vulkan layer turns on with this
     for item in shlex.split(s["extra_env"]):
@@ -560,6 +568,11 @@ class LauncherWindow(QMainWindow):
         self.async_readback = self.check(form, "Asynchronous readbacks", "async_readback",
                                          "The game's thread waits for the GPU instead of the "
                                          "command thread.")
+        self.fast_cpu_path = self.check(form, "Faster CPU path (experimental)", "fast_cpu_path",
+                                        "Batched memory sync, buffers by address, a global image "
+                                        "table, write tracking without signals, lean draws and "
+                                        "submission on the recording thread. Needs the two-stage "
+                                        "draw pipeline; the first run builds new shaders.")
         self.mangohud = self.check(form, "MangoHud overlay", "mangohud",
                                    "Shows FPS and frame times (MangoHud must be installed).")
         return page
@@ -708,6 +721,7 @@ class LauncherWindow(QMainWindow):
         s["async_shaders"] = self.async_shaders.isChecked()
         s["draw_pipe"] = self.draw_pipe.isChecked()
         s["async_readback"] = self.async_readback.isChecked()
+        s["fast_cpu_path"] = self.fast_cpu_path.isChecked()
         s["mangohud"] = self.mangohud.isChecked()
         s["extra_env"] = self.extra_env.text().strip()
         s["extra_args"] = self.extra_args.text().strip()
