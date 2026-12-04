@@ -177,6 +177,24 @@ private:
     // Continuous recording.
     std::array<Batch, 3> batches;
     std::unique_ptr<Binder> record_binder; // RecordDispatch/RecordDraw's, reused item after item
+    // The render pass open in the batch being recorded: its attachments and area.
+    struct OpenPass {
+        bool open = false;
+        std::array<VkImageView, 8> colors{};
+        u32 color_count = 0;
+        VkImageView depth = VK_NULL_HANDLE;
+        bool stencil = false;
+        u32 width = 0, height = 0, layers = 0;
+        VkPipeline pipeline = VK_NULL_HANDLE; // bound last in it
+        bool wrote_memory = false;            // its last draw wrote a buffer or storage image
+        bool operator==(const OpenPass& other) const {
+            return open == other.open && colors == other.colors &&
+                   color_count == other.color_count && depth == other.depth &&
+                   stencil == other.stencil && width == other.width && height == other.height &&
+                   layers == other.layers;
+        }
+    };
+    OpenPass pass;
     u32 batch_index = 0;
     struct GraphicsEntry {
         VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -216,6 +234,11 @@ public:
 
     // Submits the batch being recorded (if any).
     void SubmitBatch();
+    // Ends the render pass draws are being recorded into, if one is open: consecutive draws into
+    // the same targets share one pass (no barrier between them, as on the GPU, where draws into
+    // the same targets are ordered by the hardware); the game's cache flushes and waits end it
+    // (the frontend calls this on them), as does any other kind of work.
+    void EndPass();
     // Called right before a batch is submitted (the memory mirror is brought up to date then:
     // the batch's work reads it when it runs).
     std::function<void()> before_submit;
@@ -226,8 +249,12 @@ public:
     // on — in shadow mode the native renderer then reads memory at the time the layer does
     // (diagnostics: the game writes data once the layer's GPU is done with it, not ours).
     bool synchronous = false;
+    // Consecutive draws into the same targets share a render pass (SOTC_NATIVE_PASSES=0: one
+    // pass and a full barrier per draw, as before, for diagnostics).
+    bool merge_passes = true;
     struct Counters {
-        u64 items = 0, batches = 0, pipelines_made = 0, uploads = 0, waits = 0, memory_ops = 0;
+        u64 items = 0, batches = 0, pipelines_made = 0, uploads = 0, waits = 0, memory_ops = 0,
+            passes = 0;
     };
     Counters counters;
 };

@@ -67,6 +67,8 @@ constexpr u32 DmaData = 0x50;
 constexpr u32 EventWriteEop = 0x47;
 constexpr u32 EventWriteEos = 0x48;
 constexpr u32 ReleaseMem = 0x49;
+constexpr u32 SurfaceSync = 0x43;
+constexpr u32 AcquireMem = 0x58;
 } // namespace op
 
 constexpr u32 NumRegs = 0xD000;
@@ -234,6 +236,13 @@ public:
                 opcode == op::ReleaseMem || opcode == op::EventWriteEos) {
                 std::scoped_lock lock{mutex};
                 RecordMemoryOp(packet, opcode);
+            } else if (opcode == op::EventWrite || opcode == op::AcquireMem ||
+                       opcode == op::SurfaceSync) {
+                // The game flushes or waits for caches here: what the draws before wrote is
+                // read after, so their render pass ends (a barrier follows).
+                std::scoped_lock lock{mutex};
+                executor->EndPass();
+                ++stats.pass_breaks;
             }
             return;
         }
@@ -1775,12 +1784,12 @@ private:
             LOG_INFO("Native",
                      "run: {} items recorded natively, {:.2f} us an item ({:.2f} us of it "
                      "describing), {:.1f} ms/s; {} batches, {} pipelines made, {} uploads, {} "
-                     "waits for the GPU",
+                     "waits for the GPU; {} render passes in all, {} ended by cache syncs",
                      stats.run_items,
                      stats.run_items ? stats.run_ns / 1e3 / stats.run_items : 0.0,
                      stats.run_items ? stats.run_describe_ns / 1e3 / stats.run_items : 0.0,
                      stats.run_ns / 1e6 / seconds, c.batches, c.pipelines_made, c.uploads,
-                     c.waits);
+                     c.waits, c.passes, stats.pass_breaks);
             for (const auto& [what, count] : run_results) {
                 LOG_INFO("Native", "run:   {} {}", count, what);
             }
@@ -1890,6 +1899,7 @@ private:
         u64 speculative_same = 0, speculative_different = 0, walk_faults = 0;
         u64 state_draws = 0, state_skipped = 0, state_ns = 0, state_read_ns = 0, state_hits = 0;
         u64 run_items = 0, run_ns = 0, run_describe_ns = 0;
+        u64 pass_breaks = 0; // render passes ended by the game's cache syncs
         double lead_us = 0, resolve_us = 0;
         u64 buffer_bindings = 0, buffer_bytes = 0, huge_buffers = 0;
         u64 largest_size = 0, largest_address = 0;
@@ -2068,6 +2078,9 @@ void InstallFrontend() {
                 const char* run = std::getenv("SOTC_NATIVE_RUN");
                 g_frontend->executor->record_only = run && std::string{run} == "record";
                 g_frontend->executor->synchronous = run && std::string{run} == "sync";
+                if (const char* passes = std::getenv("SOTC_NATIVE_PASSES")) {
+                    g_frontend->executor->merge_passes = std::string{passes} != "0";
+                }
                 gpu::SetCpuWriteObserver([](std::uint64_t address, std::uint64_t size) {
                     g_frontend->mirror->NoteCpuWrite(address, size);
                 });

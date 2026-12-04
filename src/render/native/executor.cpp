@@ -69,6 +69,10 @@ struct Executor::Binder {
     // images are not read back, and images are uploaded once.
     Batch* batch = nullptr;
     std::vector<u32> tail; // BindStage's scratch: BDA slots, then bindless image indices
+    // What decides whether a draw may join the open render pass (no barrier before it): it
+    // writes memory (a buffer, a storage image, the GDS), or samples one of these images.
+    bool writes_memory = false;
+    std::vector<const void*> sampled;
 
     // Empties it for the next item, keeping the vectors' storage (continuous recording reuses
     // one binder: no allocation per item).
@@ -80,6 +84,8 @@ struct Executor::Binder {
         push = {};
         buffer_index = 0;
         uploads.clear();
+        writes_memory = false;
+        sampled.clear();
         copies.clear();
         written.clear();
         written_images.clear();
@@ -395,6 +401,7 @@ std::string Executor::BindStage(Binder& binder, const Stage& stage, VkShaderStag
             tail.push_back(0);
             continue;
         }
+        binder.writes_memory |= b.written;
         switch (b.kind) {
         case translate::BufferKind::Guest: {
             if (!b.address || !b.size) {
@@ -454,6 +461,7 @@ std::string Executor::BindStage(Binder& binder, const Stage& stage, VkShaderStag
             break;
         default:
             if (std::string_view{b.name} == "gds" && EnsureGds()) {
+                binder.writes_memory = true; // the GDS is for counters
                 binder.buffers.push_back({gds.buffer, 0, gds.size});
                 break;
             }
@@ -486,6 +494,8 @@ std::string Executor::BindStage(Binder& binder, const Stage& stage, VkShaderStag
         if (!entry) {
             return "skip: image could not be made";
         }
+        binder.writes_memory |= b.written;
+        binder.sampled.push_back(entry);
         const bool from_layer = j < stage.layer_images.size() && !stage.layer_images[j].empty();
         if (!binder.batch || !entry->uploaded) {
             binder.uploads.emplace_back(entry, from_layer ? &stage.layer_images[j] : nullptr);
@@ -1488,12 +1498,21 @@ void Executor::ReportLost() {
     }
 }
 
+void Executor::EndPass() {
+    if (!pass.open) {
+        return;
+    }
+    device.api().vkCmdEndRendering(batches[batch_index].cmd);
+    pass = {};
+}
+
 void Executor::SubmitBatch() {
     Batch& batch = batches[batch_index];
     if (!batch.recording) {
         return;
     }
     const auto& api = device.api();
+    EndPass();
     api.vkEndCommandBuffer(batch.cmd);
     api.vkResetFences(device.handle(), 1, &batch.fence);
     images.TakeTemporaries(batch.temporary, batch.temporary_pools);
@@ -1622,6 +1641,7 @@ std::string Executor::RecordDispatch(const Dispatch& d) {
         return "error: the batch's descriptor pool is full";
     }
     WriteSet(binder, set);
+    EndPass(); // dispatches are recorded outside render passes
     const VkCommandBuffer cmd = batch->cmd;
     for (const auto& [entry, linear] : binder.uploads) {
         images.RecordUpload(cmd, *entry);
@@ -1872,28 +1892,66 @@ std::string Executor::RecordDraw(const Draw& d, u64 state_key, u64 indirect_args
 
     // --- record ----------------------------------------------------------------------------------
     const VkCommandBuffer cmd = batch->cmd;
-    for (const auto& [image, linear] : binder.uploads) {
-        images.RecordUpload(cmd, *image);
-        ++counters.uploads;
+    // The pass this draw renders into: the open one when the targets are the same and nothing
+    // has to happen outside a pass first (uploads, clears).
+    OpenPass wanted{.open = true,
+                    .color_count = static_cast<u32>(attachments.size()),
+                    .depth = draw.depth.used ? depth_attachment.imageView : VK_NULL_HANDLE,
+                    .stencil = stencil,
+                    .width = draw.width,
+                    .height = draw.height,
+                    .layers = layers};
+    for (size_t i = 0; i < attachments.size() && i < wanted.colors.size(); ++i) {
+        wanted.colors[i] = attachments[i].imageView;
     }
+    bool uploads = !binder.uploads.empty();
     for (ImageCache::Entry* target : targets) {
-        if (!target->uploaded) {
-            images.RecordUpload(cmd, *target);
+        uploads |= !target->uploaded;
+    }
+    const bool clears = depth_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                        (stencil && stencil_attachment.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR);
+    // The open pass's targets this draw samples: what earlier draws in it rendered is only
+    // visible after a barrier.
+    bool samples_target = false;
+    for (const void* image : binder.sampled) {
+        samples_target |= std::find(targets.begin(), targets.end(), image) != targets.end();
+    }
+    const bool joins = merge_passes && pass == wanted && !uploads && !clears &&
+                       attachments.size() <= wanted.colors.size() && !samples_target &&
+                       !binder.writes_memory && !pass.wrote_memory;
+    if (!joins) {
+        EndPass();
+        for (const auto& [image, linear] : binder.uploads) {
+            images.RecordUpload(cmd, *image);
             ++counters.uploads;
         }
+        for (ImageCache::Entry* target : targets) {
+            if (!target->uploaded) {
+                images.RecordUpload(cmd, *target);
+                ++counters.uploads;
+            }
+        }
+        FullBarrier(api, cmd);
+        const VkRenderingInfo rendering{
+            .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+            .renderArea = {{0, 0}, {draw.width, draw.height}},
+            .layerCount = layers,
+            .colorAttachmentCount = static_cast<u32>(attachments.size()),
+            .pColorAttachments = attachments.data(),
+            .pDepthAttachment = draw.depth.used ? &depth_attachment : nullptr,
+            .pStencilAttachment = stencil ? &stencil_attachment : nullptr,
+        };
+        api.vkCmdBeginRendering(cmd, &rendering);
+        pass = wanted;
+        ++counters.passes;
     }
-    FullBarrier(api, cmd);
-    const VkRenderingInfo rendering{
-        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-        .renderArea = {{0, 0}, {draw.width, draw.height}},
-        .layerCount = layers,
-        .colorAttachmentCount = static_cast<u32>(attachments.size()),
-        .pColorAttachments = attachments.data(),
-        .pDepthAttachment = draw.depth.used ? &depth_attachment : nullptr,
-        .pStencilAttachment = stencil ? &stencil_attachment : nullptr,
-    };
-    api.vkCmdBeginRendering(cmd, &rendering);
-    api.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entry->pipeline);
+    // A draw that writes memory gets a pass of its own: the next draw starts another one, after
+    // a barrier.
+    pass.wrote_memory = binder.writes_memory;
+    if (pass.pipeline != entry->pipeline) {
+        api.vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entry->pipeline);
+        pass.pipeline = entry->pipeline;
+    }
     SetDynamicState(api, cmd, draw, device.HasDynamicWriteMask() && !formats.empty());
     const VkDescriptorSet sets[2] = {set, table};
     api.vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, entry->layout, 0, 2, sets, 0,
@@ -1921,7 +1979,7 @@ std::string Executor::RecordDraw(const Draw& d, u64 state_key, u64 indirect_args
     } else {
         api.vkCmdDraw(cmd, draw.count, draw.instances, draw.vertex_offset, draw.instance_offset);
     }
-    api.vkCmdEndRendering(cmd);
+    // The pass stays open for the next draw (EndPass).
     Mark(cmd, {.serial = ++serial,
                .hash = (d.vertex.program->hash << 32) ^
                        (d.fragment.program ? d.fragment.program->hash : 0),
@@ -1989,6 +2047,7 @@ bool Executor::RecordFill(u64 address, u64 size, u32 value, bool in_gds) {
         !Range(address, size, in_gds, buffer, offset)) {
         return false;
     }
+    EndPass(); // transfers are recorded outside render passes
     TransferBarrier(device.api(), batch->cmd);
     device.api().vkCmdFillBuffer(batch->cmd, buffer, offset, size, value);
     ++counters.memory_ops;
@@ -2004,6 +2063,7 @@ bool Executor::RecordCopy(u64 destination, bool destination_gds, u64 source, boo
         !Range(source, size, source_gds, src, src_offset)) {
         return false;
     }
+    EndPass(); // transfers are recorded outside render passes
     TransferBarrier(device.api(), batch->cmd);
     const VkBufferCopy region{src_offset, dst_offset, size};
     device.api().vkCmdCopyBuffer(batch->cmd, src, dst, 1, &region);
@@ -2019,6 +2079,7 @@ bool Executor::RecordWrite(u64 address, const u32* data, u32 dwords) {
         !Range(address, u64{dwords} * 4, false, buffer, offset)) {
         return false;
     }
+    EndPass(); // transfers are recorded outside render passes
     TransferBarrier(device.api(), batch->cmd);
     device.api().vkCmdUpdateBuffer(batch->cmd, buffer, offset, u64{dwords} * 4, data);
     ++counters.memory_ops;
