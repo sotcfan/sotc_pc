@@ -3,10 +3,13 @@
 #include <array>
 #include <functional>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
+
+#include <xxhash.h>
 
 #include "common/types.h"
 #include "render/shader_translate.h"
@@ -144,8 +147,23 @@ private:
     VkDescriptorSet table = VK_NULL_HANDLE;
     std::unordered_map<VkImageView, u32> table_indices;
     u32 next_index = 1;
-    std::map<std::vector<u32>, VkImageView> views; // by {entry, view parameters}
-    std::map<std::vector<u32>, VkSampler> samplers; // by the sampler's parameters
+    // Fixed size keys, hashed whole (zero initialised, so padding never differs): looked up for
+    // every image and sampler of every item.
+    struct KeyHash {
+        template <typename T>
+        size_t operator()(const T& key) const {
+            return XXH3_64bits(&key, sizeof(key));
+        }
+    };
+    // A view: the image cache's entry and the view's parameters.
+    struct ViewKey {
+        const void* entry = nullptr;
+        std::array<u32, 12> words{};
+        bool operator==(const ViewKey&) const = default;
+    };
+    using SamplerKey = std::array<u32, (sizeof(translate::SamplerBinding) + 3) / 4>;
+    std::unordered_map<ViewKey, VkImageView, KeyHash> views;
+    std::unordered_map<SamplerKey, VkSampler, KeyHash> samplers;
     // The dynamic loads' page table (one device address per 64 KiB page of the 40-bit space,
     // pointing into the mirror) and fault buffer (a bit per page).
     vk::HostBuffer page_table, fault_buffer;
@@ -158,6 +176,7 @@ private:
 
     // Continuous recording.
     std::array<Batch, 3> batches;
+    std::unique_ptr<Binder> record_binder; // RecordDispatch/RecordDraw's, reused item after item
     u32 batch_index = 0;
     struct GraphicsEntry {
         VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
@@ -166,7 +185,7 @@ private:
         std::vector<VkShaderModule> aux_modules;
     };
     std::unordered_map<u64, GraphicsEntry> graphics_pipelines; // by state key
-    std::map<std::vector<u32>, VkImageView> target_views;       // attachment views
+    std::unordered_map<ViewKey, VkImageView, KeyHash> target_views; // attachment views
     // Progress markers: after each item the GPU writes its serial (VK_AMD_buffer_marker), and the
     // last items' descriptions are kept: when the device is lost, which item it stopped at.
     vk::HostBuffer marker;

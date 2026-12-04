@@ -229,8 +229,12 @@ public:
         const u32 opcode = (header >> 8) & 0xFF;
         const bool draw = IsDraw(opcode);
         if (run_native && executor && !draw && !IsDispatch(opcode)) {
-            std::scoped_lock lock{mutex};
-            RecordMemoryOp(packet, opcode);
+            // Only the packets that write memory take the lock (most are register writes).
+            if (opcode == op::DmaData || opcode == op::WriteData || opcode == op::EventWriteEop ||
+                opcode == op::ReleaseMem || opcode == op::EventWriteEos) {
+                std::scoped_lock lock{mutex};
+                RecordMemoryOp(packet, opcode);
+            }
             return;
         }
         if (!draw && !IsDispatch(opcode)) {
@@ -466,8 +470,8 @@ public:
         default:
             return; // nothing written to memory
         }
-        ++run_results[recorded ? "memory op recorded"
-                               : known ? "memory op not recorded" : "memory op not supported"];
+        Tally(recorded ? "memory op recorded"
+                               : known ? "memory op not recorded" : "memory op not supported");
     }
 
     // N4d-3 (SOTC_NATIVE_RUN=1): every draw and dispatch the layer runs is recorded natively
@@ -479,14 +483,15 @@ public:
         if (!awaiting_draw) {
             if ((awaiting_opcode != op::DispatchDirect && awaiting_opcode != op::DispatchIndirect) ||
                 !layer[Compute]) {
-                ++run_results["skip: not a dispatch"];
+                Tally("skip: not a dispatch");
                 return;
             }
             if (skip_programs.contains(layer[Compute])) {
-                ++run_results["skip: listed in SOTC_NATIVE_SKIP"];
+                Tally("skip: listed in SOTC_NATIVE_SKIP");
                 return;
             }
-            translate::TranslatedProgram program;
+            // The descriptions go into kept scratch (no allocation per item).
+            translate::TranslatedProgram& program = run_scratch.vs;
             translate::DescribeLayerProgram(infos[Compute], program, true);
             Executor::Dispatch dispatch;
             dispatch.stage = {&program, permutations[Compute], {}};
@@ -506,23 +511,24 @@ public:
             stats.run_describe_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(described - start).count();
         } else {
             if (!layer[Vertex] || layer[Geometry] || layer[Hull] || layer[Local] || layer[Export]) {
-                ++run_results["skip: shader stages"];
+                Tally("skip: shader stages");
                 return;
             }
             const u32 opcode = (awaiting_packet[0] >> 8) & 0xFF;
             const bool indirect = opcode == op::DrawIndirect || opcode == op::DrawIndexIndirect;
             if (!indirect && opcode != op::DrawIndex2 && opcode != op::DrawIndexOffset2 &&
                 opcode != op::DrawIndexAuto) {
-                ++run_results["skip: draw packet"];
+                Tally("skip: draw packet");
                 return;
             }
-            translate::TranslatedDraw draw;
+            translate::TranslatedDraw& draw = run_scratch.draw;
             u64 hash = 0;
             if (!BuildState(permutations, infos, draw, hash)) {
-                ++run_results["skip: state"];
+                Tally("skip: state");
                 return;
             }
-            translate::TranslatedProgram vs, ps;
+            translate::TranslatedProgram& vs = run_scratch.vs;
+            translate::TranslatedProgram& ps = run_scratch.ps;
             translate::DescribeLayerProgram(infos[Vertex], vs, true);
             Executor::Draw job;
             job.state = &draw;
@@ -536,7 +542,8 @@ public:
                 job, hash, indirect ? gpu::ReadIndirectArgsAddress() + awaiting_packet[1] : 0);
             stats.run_describe_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(described - start).count();
         }
-        ++run_results[result.empty() ? "recorded" : result.substr(0, result.find(" 0x"))];
+        Tally(result.empty() ? std::string_view{"recorded"}
+                             : std::string_view{result}.substr(0, result.find(" 0x")));
         stats.run_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
         ++stats.run_items;
     }
@@ -1973,7 +1980,20 @@ public:
     // shaders that wait on the GPU for values the native renderer does not write yet).
     std::unordered_set<u64> skip_programs;
 private:
-    std::map<std::string, u64> run_results;
+    // Transparent: counted by string_view, no string made per item (Tally).
+    std::map<std::string, u64, std::less<>> run_results;
+    // RecordNative's descriptions, kept from item to item (their vectors keep their storage).
+    struct {
+        translate::TranslatedProgram vs, ps;
+        translate::TranslatedDraw draw;
+    } run_scratch;
+    void Tally(std::string_view what) {
+        auto it = run_results.find(what);
+        if (it == run_results.end()) {
+            it = run_results.emplace(std::string{what}, 0).first;
+        }
+        ++it->second;
+    }
     std::map<std::string, u64> draw_results;
     std::map<u64, u64> draw_same_programs;
     std::map<u64, std::pair<u64, u64>> draw_different_programs;

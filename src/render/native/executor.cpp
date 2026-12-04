@@ -25,16 +25,77 @@ struct PushData {
 // the GPU layer does (Rasterizer::BindSize: SOTC_UNBOUNDED_WINDOW, 64 MiB).
 constexpr u64 UnboundedWindow = 64ull << 20;
 
-std::vector<u32> Words(const void* data, size_t bytes) {
-    std::vector<u32> words((bytes + 3) / 4);
-    std::memcpy(words.data(), data, bytes);
-    return words;
-}
-
 } // namespace
 
+// What one piece of work binds, gathered stage by stage (BindStage) before set 0 is made.
+struct Executor::Binder {
+    std::vector<VkDescriptorSetLayoutBinding> layout; // set 0's bindings, in order
+    // Per binding: a buffer or an image/sampler descriptor (index into the vectors below).
+    struct Write {
+        VkDescriptorType type;
+        size_t index;
+    };
+    std::vector<Write> writes;
+    std::vector<VkDescriptorBufferInfo> buffers;
+    std::vector<VkDescriptorImageInfo> images;
+    PushData push{};
+    u32 buffer_index = 0; // Shader::PushData's buffer counter, across stages
+    // Images to upload before the run: the entry and its linear contents (null: the mirror).
+    std::vector<std::pair<ImageCache::Entry*, const std::vector<u8>*>> uploads;
+    // Window ranges copied into written buffers' own copies before the run.
+    struct Copy {
+        VkBuffer source;
+        u64 offset;
+        VkBuffer destination;
+        u64 size;
+    };
+    std::vector<Copy> copies;
+    struct WrittenBuffer {
+        size_t output;
+        vk::HostBuffer buffer;
+        u64 adjust;
+    };
+    std::vector<WrittenBuffer> written;
+    struct WrittenImage {
+        size_t output;
+        ImageCache::Entry* entry;
+        vk::HostBuffer before, after;
+    };
+    std::vector<WrittenImage> written_images;
+    std::vector<vk::HostBuffer> temporary; // freed after the run
+    std::vector<VkImageView> temporary_views;
+    // Continuous recording (RecordDispatch, RecordDraw): small data goes to the batch's ring,
+    // written buffers are bound in place (the mirror is the native renderer's memory), written
+    // images are not read back, and images are uploaded once.
+    Batch* batch = nullptr;
+    std::vector<u32> tail; // BindStage's scratch: BDA slots, then bindless image indices
+
+    // Empties it for the next item, keeping the vectors' storage (continuous recording reuses
+    // one binder: no allocation per item).
+    void Reset(Batch* for_batch) {
+        layout.clear();
+        writes.clear();
+        buffers.clear();
+        images.clear();
+        push = {};
+        buffer_index = 0;
+        uploads.clear();
+        copies.clear();
+        written.clear();
+        written_images.clear();
+        temporary.clear();
+        temporary_views.clear();
+        batch = for_batch;
+    }
+
+    void Add(VkDescriptorType type, VkShaderStageFlags stage, size_t index) {
+        layout.push_back({static_cast<u32>(layout.size()), type, 1, stage, nullptr});
+        writes.push_back({type, index});
+    }
+};
+
 Executor::Executor(vk::Device& device_, MemoryMirror& mirror_, ImageCache& images_)
-    : device{device_}, mirror{mirror_}, images{images_} {}
+    : device{device_}, mirror{mirror_}, images{images_}, record_binder{std::make_unique<Binder>()} {}
 
 Executor::~Executor() {
     const auto& api = device.api();
@@ -183,13 +244,11 @@ bool Executor::EnsurePageTable() {
 
 VkImageView Executor::View(const void* entry_pointer, const translate::ImageBinding& b) {
     const auto& entry = *static_cast<const ImageCache::Entry*>(entry_pointer);
-    std::vector<u32> key = Words(&entry_pointer, sizeof(entry_pointer));
-    key.push_back(b.written); // a storage view and a sampled one differ in usage
-    for (const u32 word : {b.view_type, b.view_format, b.swizzle[0], b.swizzle[1], b.swizzle[2],
-                           b.swizzle[3], b.view_base_level, b.view_levels, b.view_base_layer,
-                           b.view_layers, std::bit_cast<u32>(b.view_min_lod)}) {
-        key.push_back(word);
-    }
+    // A storage view and a sampled one differ in usage (`written`).
+    const ViewKey key{entry_pointer,
+                      {u32{b.written}, b.view_type, b.view_format, b.swizzle[0], b.swizzle[1],
+                       b.swizzle[2], b.swizzle[3], b.view_base_level, b.view_levels,
+                       b.view_base_layer, b.view_layers, std::bit_cast<u32>(b.view_min_lod)}};
     if (const auto it = views.find(key); it != views.end()) {
         return it->second;
     }
@@ -221,12 +280,13 @@ VkImageView Executor::View(const void* entry_pointer, const translate::ImageBind
     if (device.api().vkCreateImageView(device.handle(), &info, nullptr, &view) != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
-    views.emplace(std::move(key), view);
+    views.emplace(key, view);
     return view;
 }
 
 VkSampler Executor::Sampler(const translate::SamplerBinding& b) {
-    std::vector<u32> key = Words(&b, sizeof(b));
+    SamplerKey key{};
+    std::memcpy(key.data(), &b, sizeof(b));
     if (const auto it = samplers.find(key); it != samplers.end()) {
         return it->second;
     }
@@ -251,57 +311,10 @@ VkSampler Executor::Sampler(const translate::SamplerBinding& b) {
     if (device.api().vkCreateSampler(device.handle(), &info, nullptr, &sampler) != VK_SUCCESS) {
         return VK_NULL_HANDLE;
     }
-    samplers.emplace(std::move(key), sampler);
+    samplers.emplace(key, sampler);
     return sampler;
 }
 
-// What one piece of work binds, gathered stage by stage (BindStage) before set 0 is made.
-struct Executor::Binder {
-    std::vector<VkDescriptorSetLayoutBinding> layout; // set 0's bindings, in order
-    // Per binding: a buffer or an image/sampler descriptor (index into the vectors below).
-    struct Write {
-        VkDescriptorType type;
-        size_t index;
-    };
-    std::vector<Write> writes;
-    std::vector<VkDescriptorBufferInfo> buffers;
-    std::vector<VkDescriptorImageInfo> images;
-    PushData push{};
-    u32 buffer_index = 0; // Shader::PushData's buffer counter, across stages
-    // Images to upload before the run: the entry and its linear contents (null: the mirror).
-    std::vector<std::pair<ImageCache::Entry*, const std::vector<u8>*>> uploads;
-    // Window ranges copied into written buffers' own copies before the run.
-    struct Copy {
-        VkBuffer source;
-        u64 offset;
-        VkBuffer destination;
-        u64 size;
-    };
-    std::vector<Copy> copies;
-    struct WrittenBuffer {
-        size_t output;
-        vk::HostBuffer buffer;
-        u64 adjust;
-    };
-    std::vector<WrittenBuffer> written;
-    struct WrittenImage {
-        size_t output;
-        ImageCache::Entry* entry;
-        vk::HostBuffer before, after;
-    };
-    std::vector<WrittenImage> written_images;
-    std::vector<vk::HostBuffer> temporary; // freed after the run
-    std::vector<VkImageView> temporary_views;
-    // Continuous recording (RecordDispatch, RecordDraw): small data goes to the batch's ring,
-    // written buffers are bound in place (the mirror is the native renderer's memory), written
-    // images are not read back, and images are uploaded once.
-    Batch* batch = nullptr;
-
-    void Add(VkDescriptorType type, VkShaderStageFlags stage, size_t index) {
-        layout.push_back({static_cast<u32>(layout.size()), type, 1, stage, nullptr});
-        writes.push_back({type, index});
-    }
-};
 
 VkShaderModule Executor::Module(const translate::TranslatedProgram& program, u64 permutation,
                                 std::string& error) {
@@ -356,7 +369,8 @@ std::string Executor::BindStage(Binder& binder, const Stage& stage, VkShaderStag
                                 u64 lds_bytes, std::vector<Output>& outputs) {
     const auto& program = *stage.program;
     const u64 alignment = device.StorageAlignment();
-    std::vector<u32> tail; // BDA slots, then bindless image indices
+    std::vector<u32>& tail = binder.tail;
+    tail.clear();
     size_t flatbuf = ~size_t{0};
 
     // --- buffers (Rasterizer::BindBuffers) ----------------------------------------------------
@@ -566,7 +580,8 @@ bool Executor::MakeSet(Binder& binder, VkDescriptorSetLayout& layout, VkDescript
 }
 
 void Executor::WriteSet(Binder& binder, VkDescriptorSet set) {
-    std::vector<VkWriteDescriptorSet> writes;
+    thread_local std::vector<VkWriteDescriptorSet> writes;
+    writes.clear();
     for (u32 i = 0; i < binder.writes.size(); ++i) {
         const auto& w = binder.writes[i];
         VkWriteDescriptorSet write{
@@ -1540,9 +1555,9 @@ std::string Executor::RecordDispatch(const Dispatch& d) {
     if (!batch) {
         return "error: no batch";
     }
-    Binder binder;
-    binder.batch = batch;
-    std::vector<Output> unused;
+    Binder& binder = *record_binder;
+    binder.Reset(batch);
+    std::vector<Output> unused; // stays empty: continuous recording reads nothing back
     VkBuffer args_window = VK_NULL_HANDLE;
     u64 args_offset = 0;
     if (d.indirect_args && !mirror.Locate(d.indirect_args, 12, args_window, args_offset)) {
@@ -1652,9 +1667,9 @@ std::string Executor::RecordDraw(const Draw& d, u64 state_key, u64 indirect_args
     if (!batch) {
         return "error: no batch";
     }
-    Binder binder;
-    binder.batch = batch;
-    std::vector<Output> unused;
+    Binder& binder = *record_binder;
+    binder.Reset(batch);
+    std::vector<Output> unused; // stays empty: continuous recording reads nothing back
     const auto ring_full = [&](const std::string& result) {
         if (result.starts_with("error: no flatbuf")) {
             SubmitBatch();
@@ -1676,17 +1691,27 @@ std::string Executor::RecordDraw(const Draw& d, u64 state_key, u64 indirect_args
 
     // --- targets: the image cache's own images, persistent; uploaded from the mirror once ---
     const bool stencil = draw.depth.used && draw.depth.stencil;
-    std::vector<VkRenderingAttachmentInfo> attachments(draw.colors.size());
-    std::vector<VkFormat> formats(draw.colors.size(), VK_FORMAT_UNDEFINED);
-    std::vector<VkPipelineColorBlendAttachmentState> blends(draw.colors.size());
+    // Per item scratch, kept (no allocation per item).
+    thread_local std::vector<VkRenderingAttachmentInfo> attachments;
+    thread_local std::vector<VkFormat> formats;
+    thread_local std::vector<VkPipelineColorBlendAttachmentState> blends;
+    thread_local std::vector<ImageCache::Entry*> targets;
+    thread_local std::vector<VkBuffer> vertex_buffers;
+    thread_local std::vector<VkDeviceSize> vertex_offsets;
+    attachments.assign(draw.colors.size(), {});
+    formats.assign(draw.colors.size(), VK_FORMAT_UNDEFINED);
+    blends.assign(draw.colors.size(), {});
+    targets.clear();
+    vertex_buffers.clear();
+    vertex_offsets.clear();
     u32 layers = 1;
     const auto target_view = [&](ImageCache::Entry* entry, VkImageViewType type, VkFormat format,
                                  const std::array<u32, 4>& swizzle,
                                  const VkImageSubresourceRange& range) {
-        std::vector<u32> key = Words(&entry, sizeof(entry));
-        key.insert(key.end(), {u32(type), u32(format), swizzle[0], swizzle[1], swizzle[2],
-                               swizzle[3], range.aspectMask, range.baseMipLevel,
-                               range.baseArrayLayer, range.layerCount});
+        const ViewKey key{entry,
+                          {u32(type), u32(format), swizzle[0], swizzle[1], swizzle[2], swizzle[3],
+                           range.aspectMask, range.baseMipLevel, range.baseArrayLayer,
+                           range.layerCount}};
         if (const auto it = target_views.find(key); it != target_views.end()) {
             return it->second;
         }
@@ -1710,11 +1735,10 @@ std::string Executor::RecordDraw(const Draw& d, u64 state_key, u64 indirect_args
         };
         VkImageView view = VK_NULL_HANDLE;
         if (api.vkCreateImageView(handle, &info, nullptr, &view) == VK_SUCCESS) {
-            target_views.emplace(std::move(key), view);
+            target_views.emplace(key, view);
         }
         return view;
     };
-    std::vector<ImageCache::Entry*> targets;
     for (size_t i = 0; i < draw.colors.size(); ++i) {
         const translate::ColorTarget& target = draw.colors[i];
         attachments[i] = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -1820,8 +1844,6 @@ std::string Executor::RecordDraw(const Draw& d, u64 state_key, u64 indirect_args
     binder.push.viewport = draw.push_viewport;
 
     // --- vertex, index and indirect data: the mirror's windows -------------------------------
-    std::vector<VkBuffer> vertex_buffers;
-    std::vector<VkDeviceSize> vertex_offsets;
     for (const auto& input : draw.vertex_inputs) {
         VkBuffer window = VK_NULL_HANDLE;
         u64 offset = 0;

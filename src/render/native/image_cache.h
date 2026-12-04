@@ -5,7 +5,10 @@
 #include <memory>
 #include <span>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
+
+#include <xxhash.h>
 
 #include "common/types.h"
 #include "render/shader_translate.h"
@@ -76,10 +79,12 @@ private:
         u32 guest_size, vk_format;
         std::array<u32, 3> extent;
         u32 levels, layers, tiling;
-        bool operator<(const Identity& other) const {
-            return std::tie(address, guest_size, vk_format, extent, levels, layers, tiling) <
-                   std::tie(other.address, other.guest_size, other.vk_format, other.extent,
-                            other.levels, other.layers, other.tiling);
+        bool operator==(const Identity&) const = default;
+    };
+    static_assert(sizeof(Identity) == 40); // no padding: hashed whole
+    struct IdentityHash {
+        size_t operator()(const Identity& identity) const {
+            return XXH3_64bits(&identity, sizeof(identity));
         }
     };
     VkPipeline DetilePipeline(const translate::ImageBinding& binding);
@@ -88,7 +93,8 @@ private:
 
     vk::Device& device;
     MemoryMirror& mirror;
-    std::map<Identity, std::unique_ptr<Entry>> entries;
+    // Looked up for every image of every item: hashed.
+    std::unordered_map<Identity, std::unique_ptr<Entry>, IdentityHash> entries;
     u64 bytes = 0;
     // The detiling shader (tiling.comp): binding 0 the tiled bytes, 1 the linear output, 2 the
     // TilingInfo uniform block; one pipeline per variant and specialization.

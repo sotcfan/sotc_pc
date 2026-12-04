@@ -12,6 +12,8 @@
 #include <cstring>
 #include <span>
 #include <format>
+#include <unordered_map>
+#include <xxhash.h>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/emit_spirv_quad_rect.h"
@@ -281,10 +283,39 @@ static void FillBindings(const Shader::Info& info, TranslatedProgram& out) {
     }
     out.images = static_cast<u32>(info.images.size());
     out.samplers = static_cast<u32>(info.samplers.size());
-    out.image_bindings.clear();
-    for (const auto& desc : info.images) {
+    // An image's binding depends only on its T# and on how the shader uses it, and the same few
+    // hundred T#s come back draw after draw: their descriptions (the layout and detiling
+    // computations are the expensive part) are kept, per thread, by those 32 bytes and flags.
+    struct ImageKey {
+        std::array<u64, 4> sharp;
+        u64 use;
+        bool operator==(const ImageKey&) const = default;
+    };
+    struct ImageKeyHash {
+        size_t operator()(const ImageKey& k) const {
+            return XXH3_64bits(&k, sizeof(k));
+        }
+    };
+    thread_local std::unordered_map<ImageKey, ImageBinding, ImageKeyHash> image_cache;
+    if (image_cache.size() > 8192) {
+        image_cache.clear();
+    }
+    out.image_bindings.resize(info.images.size());
+    for (size_t i = 0; i < info.images.size(); ++i) {
+        const auto& desc = info.images[i];
         const AmdGpu::Image sharp = desc.GetSharp(info);
-        ImageBinding& image = out.image_bindings.emplace_back();
+        ImageKey key{};
+        std::memcpy(key.sharp.data(), &sharp, sizeof(sharp));
+        key.use = u64{desc.is_depth} | u64{desc.is_atomic} << 1 | u64{desc.is_array} << 2 |
+                  u64{desc.is_written} << 3 | u64{desc.is_r128} << 4 |
+                  u64{desc.is_bindless} << 5 | u64{desc.constant_mip_index} << 8 |
+                  u64(desc.mip_fallback_mode) << 16 | u64(desc.post_op) << 24;
+        ImageBinding& image = out.image_bindings[i];
+        if (const auto it = image_cache.find(key); it != image_cache.end()) {
+            image = it->second; // vectors assigned into the kept capacity
+            continue;
+        }
+        image = ImageBinding{};
         image.address = sharp.Address();
         image.width = sharp.width + 1;
         image.height = sharp.height + 1;
@@ -302,6 +333,7 @@ static void FillBindings(const Shader::Info& info, TranslatedProgram& out) {
         image.per_mip_descriptors = desc.NumBindings(info) != 1;
         image.bindless = desc.is_bindless;
         FillImage(image, sharp, desc);
+        image_cache.emplace(key, image);
     }
     out.sampler_bindings.clear();
     for (const auto& desc : info.samplers) {
