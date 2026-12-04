@@ -269,19 +269,23 @@ public:
         if (!item.resolved) {
             ++stats.unresolved_at_layer;
             ++(item.wait.gpu_label ? stats.unresolved_gpu_label : stats.unresolved_cpu_label);
-        } else {
+        } else if (!run_native || (compare_tick & 63) == 63) {
+            // How far ahead of the layer items resolve (sampled while recording natively).
             const auto now = Clock::now();
             stats.lead_us += std::chrono::duration<double, std::micro>(now - item.resolved_at).count();
             stats.resolve_us +=
                 std::chrono::duration<double, std::micro>(item.resolved_at - item.submitted).count();
             ++stats.timed;
         }
-        Compare(item, draw);
+        // The decode checked against the layer's registers: every item when only validating;
+        // one in 64 while recording natively (the check reads ~1500 registers an item).
+        if (!run_native || (++compare_tick & 63) == 0) {
+            Compare(item, draw);
+        }
         awaiting_programs = item.programs;
         awaiting_opcode = item.opcode;
         awaiting_packet = packet;
         if (!draw) {
-            awaiting_compute = item.registers;
             // The workgroup counts come with the DISPATCH_DIRECT packet itself (the registers
             // compared are the ones before it).
             if (item.opcode == op::DispatchDirect) {
@@ -292,7 +296,7 @@ public:
         if (pending_dispatch) {
             CompareDispatch();
         }
-        awaiting_flats = item.flats;
+        awaiting_item = shared; // its registers and flats, without copying them
         awaiting_speculative = item.speculative;
         awaiting_after_wait = item.after_wait;
         awaiting_draw = draw;
@@ -341,7 +345,8 @@ public:
     // bindings). False when the draw is not one the executor runs.
     bool BuildState(const u64* permutations, const void* const* infos,
                     translate::TranslatedDraw& draw, u64& hash) {
-        const auto start = Clock::now();
+        const bool timed = !run_native; // the clock costs too much per item while recording
+        const auto start = timed ? Clock::now() : Clock::time_point{};
         // The layer's live register file (its values are the draw's; TranslateDraw writes the
         // draw packet's values into it again, the same ones).
         u32* live = const_cast<u32*>(gpu::RegisterFile());
@@ -362,7 +367,7 @@ public:
             state_scratch.indirect = true;
             state_scratch.indirect_args = {1, 1, 0, 0, 0}; // the pipeline does not depend on them
         }
-        const auto read = Clock::now();
+        const auto read = timed ? Clock::now() : start;
         std::string error;
         const auto cached = state_cache.find(key);
         const bool hit = cached != state_cache.end();
@@ -376,7 +381,7 @@ public:
             }
             state_cache.emplace(key, draw);
         }
-        const auto done = Clock::now();
+        const auto done = timed ? Clock::now() : start;
         stats.state_read_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(read - start).count();
         stats.state_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(done - read).count();
         ++stats.state_draws;
@@ -496,7 +501,7 @@ public:
             Executor::Dispatch dispatch;
             dispatch.stage = {&program, permutations[Compute], {}};
             dispatch.groups = awaiting_groups;
-            dispatch.lds_bytes = ((awaiting_compute[0x13] >> 15) & 0x1FF) * 128 * 4;
+            dispatch.lds_bytes = ((awaiting_item->registers[0x13] >> 15) & 0x1FF) * 128 * 4;
             if (awaiting_opcode == op::DispatchIndirect) {
                 // DISPATCH_INDIRECT: on the graphics queue a data offset from the SET_BASE
                 // address; on a compute queue the address itself (PM4CmdDispatchIndirect's two
@@ -702,7 +707,7 @@ public:
     void SampleDispatch(u64 hash, u64 permutation, const void* info) {
         translate::TranslatedProgram program;
         translate::DescribeLayerProgram(info, program);
-        const auto& cs = awaiting_compute;
+        const auto& cs = awaiting_item->registers;
         Executor::Dispatch dispatch;
         dispatch.stage.program = &program;
         dispatch.stage.permutation = permutation;
@@ -911,7 +916,7 @@ public:
                        ? stats.speculative_same
                        : stats.speculative_different);
             }
-            const auto& mine = awaiting_flats[stage];
+            const auto& mine = awaiting_item->flats[stage];
             if (mine.empty()) {
                 ++stats.flats_unknown; // not resolved yet (or the program was not registered)
                 continue;
@@ -1641,6 +1646,10 @@ private:
     }
 
     void Report() {
+        // Called for every item: the clock is read once every 64 calls.
+        if ((++report_tick & 63) != 0) {
+            return;
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now - stats.last_report < std::chrono::seconds(5)) {
             return;
@@ -1955,7 +1964,9 @@ private:
     std::unordered_set<u64> modules_seen;
     // N4b: sampled dispatches run natively and compared with the layer's.
     u32 awaiting_opcode = 0;
-    std::vector<u32> awaiting_compute;
+    // The item the layer is about to run (its registers: the compute ones for a dispatch).
+    std::shared_ptr<const Expected> awaiting_item;
+    u64 compare_tick = 0, report_tick = 0;
     std::array<u32, 3> awaiting_groups{};
     u32 dispatches_since_sample = 0;
     Clock::time_point last_sample{};
@@ -2007,7 +2018,6 @@ private:
     std::map<std::string, u64> image_failures;
     u64 total_image_bytes = 0, total_tiled = 0, total_no_detiler = 0, total_block = 0,
         total_storage = 0, total_depth = 0;
-    std::array<std::vector<u32>, 7> awaiting_flats;
     std::array<std::vector<u32>, 7> awaiting_speculative;
     bool awaiting_pipeline = false;       // OnLayerPipeline compares awaiting_programs
     bool awaiting_draw = false;

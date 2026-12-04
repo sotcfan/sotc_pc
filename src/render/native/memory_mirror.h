@@ -125,6 +125,10 @@ private:
     mutable std::shared_mutex mutex;
     std::map<u64, std::unique_ptr<Chunk>> chunks; // by chunk index (address >> ChunkBits)
     std::map<u64, Window> windows;                 // by window index (address >> WindowBits)
+    // The windows of the first TiB, published as they are made (windows are never removed):
+    // Locate and DeviceAddress, called for every buffer of every item, read it without the lock.
+    std::array<std::atomic<const Window*>, 1024> window_table{};
+    const Window* WindowAt(u64 index) const;
     std::vector<vk::Device::MappedMemory> slabs;
     u64 slab_used = SlabSize; // bytes handed out of the last slab
     std::vector<std::pair<VkDeviceMemory, u64>> free_chunks; // {slab memory, offset}

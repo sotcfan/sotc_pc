@@ -67,6 +67,9 @@ MemoryMirror::Window* MemoryMirror::EnsureWindow(u64 index) {
         return nullptr;
     }
     Window& added = windows.emplace(index, window).first->second;
+    if (index < window_table.size()) {
+        window_table[index].store(&added, std::memory_order_release); // map nodes do not move
+    }
     // Chunks made before this window existed are bound into it too.
     const u64 first = (index << WindowBits) >> ChunkBits;
     const u64 last = ((index << WindowBits) + WindowSize) >> ChunkBits;
@@ -270,25 +273,32 @@ u64 MemoryMirror::Flush() {
     return copied;
 }
 
-u64 MemoryMirror::DeviceAddress(u64 address) const {
+const MemoryMirror::Window* MemoryMirror::WindowAt(u64 index) const {
+    if (index < window_table.size()) {
+        return window_table[index].load(std::memory_order_acquire);
+    }
     std::shared_lock lock{mutex};
-    const auto it = windows.find(address >> WindowBits);
-    return it == windows.end()
-               ? 0
-               : it->second.device_address + (address - (it->first << WindowBits));
+    const auto it = windows.find(index);
+    return it == windows.end() ? nullptr : &it->second;
+}
+
+u64 MemoryMirror::DeviceAddress(u64 address) const {
+    const u64 index = address >> WindowBits;
+    const Window* window = WindowAt(index);
+    return window ? window->device_address + (address - (index << WindowBits)) : 0;
 }
 
 bool MemoryMirror::Locate(u64 address, u64 size, VkBuffer& buffer, u64& offset) const {
     if (size > MaxRange) {
         return false;
     }
-    std::shared_lock lock{mutex};
-    const auto it = windows.find(address >> WindowBits);
-    if (it == windows.end()) {
+    const u64 index = address >> WindowBits;
+    const Window* window = WindowAt(index);
+    if (!window) {
         return false;
     }
-    buffer = it->second.buffer;
-    offset = address - (it->first << WindowBits);
+    buffer = window->buffer;
+    offset = address - (index << WindowBits);
     return true;
 }
 
