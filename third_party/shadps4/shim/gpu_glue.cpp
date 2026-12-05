@@ -564,6 +564,10 @@ void SetFaultSite(uint64_t game_address) {
     t_fault_site = game_address;
 }
 
+uint64_t FaultSite() {
+    return t_fault_site;
+}
+
 void NoteReadback(uint64_t address, uint64_t size, bool is_write) {
     if (!g_enabled) {
         return;

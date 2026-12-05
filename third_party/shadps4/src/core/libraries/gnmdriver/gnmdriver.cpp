@@ -85,10 +85,25 @@ static void ResetSubmissionLock(Platform::InterruptId irq) {
     cv_lock.notify_all();
 }
 
+// sotcport (SOTC_NO_IDLE_GATE=1, experiment): sceGnmSubmitDone does not hold the game's next
+// submissions back until the command processor ran dry. On the console the call only tells the
+// system the frame's submissions are over; here it serialized the frames: the next frame's first
+// submission waited for the whole previous frame to be recorded (frame trace, 2026-11-15), although
+// the game paces itself (it waits for the label of the frame before the last one before it ends a
+// frame). The submissions queue in order behind what is still being processed.
+static bool NoIdleGate() {
+    static const bool off = std::getenv("SOTC_NO_IDLE_GATE") != nullptr;
+    return off;
+}
+
 static void WaitGpuIdle() {
     HLE_TRACE;
     std::unique_lock lock{m_wait_idle};
-    cv_lock.wait(lock, [] { return submission_lock == 0; });
+    if (submission_lock != 0) {
+        perf::Mark('x'); // TEMP timeline: a submission starts waiting for the idle GPU
+        cv_lock.wait(lock, [] { return submission_lock == 0; });
+        perf::Mark('X'); // TEMP timeline: the wait is over
+    }
 }
 
 // Write a special ending NOP packet with N DWs data block
@@ -2359,7 +2374,7 @@ s32 PS4_SYSV_ABI sceGnmSubmitDone() {
     LOG_DEBUG(Lib_GnmDriver, "called");
     std::scoped_lock lk{m_submit_lock};
     WaitGpuIdle();
-    if (!liverpool->IsGpuIdle()) {
+    if (!liverpool->IsGpuIdle() && !NoIdleGate()) {
         submission_lock = true;
     }
     liverpool->SubmitDone();

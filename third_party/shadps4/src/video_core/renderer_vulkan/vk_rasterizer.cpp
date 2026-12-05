@@ -3019,6 +3019,12 @@ void Rasterizer::BindBuffers(const Shader::Info& stage, Shader::Backend::Binding
                                  vsharp.GetSize(), size, stage.pgm_hash);
                     }
                 }
+                if (desc.is_written) {
+                    // TEMP timeline: a shader about to write a buffer (who wrote what the game
+                    // reads back): the shader's hash and the first page, then the size.
+                    perf::Mark('m', (stage.pgm_hash << 32) | ((vsharp.base_address >> 12) & 0xffffffffull));
+                    perf::Mark('n', size);
+                }
                 const auto [buffer, offset] =
                     buffer_cache.ObtainBuffer(vsharp.base_address, size, desc.is_written,
                                               desc.is_formatted, shadow_dispatch);

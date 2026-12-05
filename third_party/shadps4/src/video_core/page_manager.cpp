@@ -1141,9 +1141,7 @@ struct SignalImpl : public PageManager::Impl {
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
         const auto addr = reinterpret_cast<VAddr>(fault_address);
-        if (perf::Enabled()) {
-            perf::SetFaultSite(GameFaultSite(context)); // sotcport TEMP
-        }
+        perf::SetFaultSite(GameFaultSite(context)); // sotcport TEMP
         const auto size = std::min<u64>(8, PageManager::GetNextPageAddr(addr) - addr);
         // sotcport: with the two-stage draw pipeline the draw recording thread owns the caches
         // too: its faults are handled inline like the GPU command thread's (which first waits

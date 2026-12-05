@@ -209,7 +209,8 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write, bool as
         return;
     }
     AsyncReadback readback;
-    perf::Mark('R'); // TEMP timeline: a guest thread reads GPU data back
+    perf::Mark('R', device_addr); // TEMP timeline: a guest thread reads GPU data back
+    perf::Mark('Q', perf::FaultSite()); // TEMP timeline: the code address that read
     // sotcport: stage B records the copy right away (the game read after a fence stage B
     // signalled, so the work writing these bytes is recorded already); without the draw
     // pipeline the command processor does it.

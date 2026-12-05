@@ -37,6 +37,7 @@ void AddWait(const char* kind, uint64_t ns);
 // The game code address of the access fault being handled on this thread (0: none), so the
 // readbacks it causes can be attributed (set by the fault handler).
 void SetFaultSite(uint64_t game_address);
+uint64_t FaultSite();
 // A readback of [address, +size) (is_write: the CPU is about to write there).
 void NoteReadback(uint64_t address, uint64_t size, bool is_write);
 // One SRT walker run: guest reads it logged, and whether any needed a readback.
